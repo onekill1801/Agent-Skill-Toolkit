@@ -390,6 +390,24 @@ class HttpWriteTest(HttpTest):
             self.assertEqual(self.post("/api/assign", {"kind": "verify"})[0], 403)
         self.assertEqual(self.get("/api/task?id=nope")[0], 404)
 
+    def test_token_route_needs_key_and_never_returns_the_file(self):
+        fake = mock.Mock()
+        fake.web_start.return_value = {"account": "a", "url": "https://claude.ai/oauth/authorize?x", "expires_in_s": 900}
+        fake.web_code.return_value = {"account": "a", "ok": True, "token": "sk-ant-oat01-…AAAA (108 ký tự)",
+                                      "file": "/secret/path", "test": "ok"}
+        fake.web_cancel.side_effect = LookupError("x")
+        with mock.patch.object(D, "_tool", return_value=fake), mock.patch.object(D.Handler, "edit_key", "k" * 24):
+            self.assertEqual(self.post("/api/token", {"op": "start", "account": "a"}, key="")[0], 403)
+            code, out = self.post("/api/token", {"op": "start", "account": "a"})
+            self.assertEqual((code, out["result"]["url"]), (200, "https://claude.ai/oauth/authorize?x"))
+            code, out = self.post("/api/token", {"op": "code", "account": "a", "code": "c#s"})
+            self.assertEqual(code, 200)
+            self.assertNotIn("file", out["result"])
+            fake.web_code.assert_called_once_with("a", "c#s", test=True)
+            self.assertEqual(self.post("/api/token", {"op": "start", "account": "../x"})[0], 400)
+            self.assertEqual(self.post("/api/token", {"op": "nope", "account": "a"})[0], 400)
+            self.assertEqual(self.post("/api/token", {"op": "cancel", "account": "a"})[0], 404)
+
 
 class ApprovalsDirTest(Base):
     def test_rc_config_follows_toolkit_state_dir(self):

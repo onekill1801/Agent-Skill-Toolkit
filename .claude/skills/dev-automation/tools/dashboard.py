@@ -18,6 +18,8 @@ fragment, never from the server) and a same-origin JSON request:
                       aTask proposal / start, accept or reject a proposal) — runs in human.web_decision and
                       only if the task's `updated` is still the one the page showed (else 409)
   POST /api/assign    new work -> a store task (verify ladder / proposal / MR review); repos only under work/
+  POST /api/token     long-lived (1-year) token for a Claude agent account: op=start -> sign-in link,
+                      op=code -> paste the browser's code, token saved + wired + tested (claude_token.py)
 Posting an MR review stays `review_post.py approve` (its approval is bound to the rendered text).
 GET /api/task?id= is the full read-only view of one task (timeline, checkpoints, evidence report).
 Secrets are never read out: the page only learns whether a secret key is set. Free text from state files
@@ -482,6 +484,23 @@ READERS = {"store": "read_store", "accounts": "read_accounts", "reviews": "read_
            "forwards": "read_forwards", "feedback": None}
 
 
+def do_token(body: dict) -> dict:
+    """claude setup-token driven from the page. The token itself never leaves the server (masked)."""
+    ct = _tool("auto-dev", "claude_token")
+    account, op = str(body.get("account") or "").strip(), body.get("op")
+    if not account or not all(c.isalnum() or c in "._-" for c in account):
+        raise ValueError("account không hợp lệ")
+    if op == "start":
+        return ct.web_start(account)
+    if op == "code":
+        out = ct.web_code(account, str(body.get("code") or ""), test=body.get("test", True) is not False)
+        out.pop("file", None)
+        return out
+    if op == "cancel":
+        return ct.web_cancel(account)
+    raise ValueError("op phải là start | code | cancel")
+
+
 def collect() -> dict:
     """Build one snapshot now (the worker's job; also `snapshot` and tests)."""
     mod = sys.modules[__name__]
@@ -638,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
                 n -= len(self.rfile.read(min(n, 65536)) or b"x" * n)
         return None
 
-    POST_ROUTES = ("/api/settings", "/api/action", "/api/assign")
+    POST_ROUTES = ("/api/settings", "/api/action", "/api/assign", "/api/token")
 
     def do_POST(self):  # noqa: N802
         raw = self._drain()
@@ -683,7 +702,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("body must be a JSON object")
-            out = do_action(body) if path == "/api/action" else do_assign(body)
+            out = {"/api/action": do_action, "/api/assign": do_assign, "/api/token": do_token}[path](body)
         except PermissionError as e:
             return self._json(403, {"ok": False, "error": self._hint(redact(str(e)))[:600]})
         except LookupError as e:
@@ -694,7 +713,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"ok": False, "error": self._hint(redact(f"{e}"))[:600]})
         except Exception as e:  # noqa: BLE001 — a tool failure is a message on the page
             return self._json(500, {"ok": False, "error": self._hint(redact(f"{type(e).__name__}: {e}"))[:600]})
-        sys.stderr.write(f"dashboard: {path} {json.dumps({k: body.get(k) for k in ('action', 'kind', 'id')})}\n")
+        sys.stderr.write(f"dashboard: {path} {json.dumps({k: body.get(k) for k in ('action', 'kind', 'id', 'op', 'account')})}\n")
         self.snapshots.wanted.set()
         return self._json(200, {"ok": True, "result": _clean(out)})
 

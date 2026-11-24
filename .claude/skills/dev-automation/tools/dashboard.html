@@ -82,6 +82,10 @@ details.help li .d { color: var(--muted); }
 .set-actions .primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 .set-actions .primary:disabled { opacity: .5; cursor: not-allowed; }
 .okmsg { color: var(--ok); } .badmsg { color: var(--bad); }
+.tok-btn { font-size: 12px; padding: 1px 8px; margin-top: 4px; }
+.tok-box { border: 1px solid var(--line, #8884); border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
+.tok-url { word-break: break-all; margin: 6px 0; } .tok-url button { margin-left: 6px; }
+#tok-code { width: min(420px, 100%); font-family: monospace; }
 .secret { display: inline-block; margin: 2px 8px 2px 0; font-size: 12px; }
 .tabbar { display: flex; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .tab { padding: 7px 12px; font: inherit; font-size: 13px; cursor: pointer; color: var(--muted); background: none; border: 0;
@@ -198,6 +202,7 @@ details.raw { margin: 4px 14px; font-size: 12px; } details.raw pre { white-space
       <span class="hint">dung lượng đọc thẳng từ Anthropic (5 phút/lần), không được thì lấy số của Orca · * = tài khoản Orca đang chọn</span></h2>
     <div data-help="accounts"></div>
     <div class="body" id="acct-body"></div>
+    <div class="body" id="tok-panel" hidden></div>
   </section>
 
   <section class="card">
@@ -490,7 +495,8 @@ function renderAccounts() {
               (a.api_error && a.usage_source !== "api" ? `<div class="note" style="color:var(--warn)">không đọc trực tiếp được: ${esc(a.api_error)}</div>` : "") +
               (a.routing && a.routing.state === "skipped" ? `<div class="note" style="color:var(--bad)">✗ agent BỎ QUA tài khoản này: ${esc(a.routing.reason || "")}</div>` : "") +
               Object.entries((a.routing && a.routing.limited) || {}).map(([m, t]) => `<div class="note" style="color:var(--warn)">⏸ ${esc(m)} hết lượt tới ${esc(clock(t))}</div>`).join("") +
-              loginLine(a.login),
+              loginLine(a.login) +
+              (a.backend === "claude" ? `<div><button class="tok-btn" data-tok="${esc(a.name)}" ${editKey ? "" : "disabled title=\"cần link có #key\""}>🔗 Sinh link token 1 năm</button></div>` : ""),
         pct(u.session), pct(u.weekly), resets.length ? esc(clock(Math.min(...resets))) : "", `<span class="note">${esc(src)}</span>`,
         `${a.today.runs} lượt<div class="note">${Math.round(a.today.seconds / 60)} phút</div>`, doing + last];
     });
@@ -507,6 +513,66 @@ function renderAccounts() {
     if (dead) html = `<div class="err">${dead}/${(d.accounts || []).length} tài khoản không chạy được — xem dòng ✗ bên dưới.</div>` + html;
     return { html, count: rows.length };
   });
+}
+
+// ------------------------------------------------------------------ 1-year token (claude setup-token)
+// The panel lives OUTSIDE the account table: the table re-renders every few seconds and would wipe the
+// code being typed. The token never reaches the page (server answers with a masked form).
+let tok = null;   // {account, url, busy, msg, bad}
+function renderTok() {
+  const el = $("tok-panel");
+  if (!tok) { el.hidden = true; el.innerHTML = ""; return; }
+  el.hidden = false;
+  const code = ($("tok-code") || {}).value || "";
+  el.innerHTML = `<div class="tok-box"><b>Token 1 năm cho ${esc(tok.account)}</b>` +
+    (tok.url ? `<ol class="note">
+      <li>Mở link bằng <b>cửa sổ ẩn danh</b>, đăng nhập ĐÚNG tài khoản ${esc(tok.account)} (token không ghi chủ — sai tài khoản là token của người khác).</li>
+      <li>Trang hiện một code → dán vào ô dưới, bấm Xác nhận. Token được lưu vào work/secrets, nối vào agents.json và chạy thử 1 lượt.</li></ol>
+      <div class="tok-url"><a href="${esc(tok.url)}" target="_blank" rel="noopener noreferrer">${esc(tok.url)}</a>
+        <button data-copy="${esc(tok.url)}">Copy link</button></div>
+      <div><input id="tok-code" placeholder="code trình duyệt hiển thị" autocomplete="off" spellcheck="false" value="${esc(code)}" ${tok.busy ? "disabled" : ""}>
+        <button data-tokop="code" ${tok.busy ? "disabled" : ""}>Xác nhận</button>
+        <button data-tokop="cancel" ${tok.busy ? "disabled" : ""}>Huỷ</button></div>`
+      : `<div><button data-tokop="close">Đóng</button></div>`) +
+    `<div class="note ${tok.bad ? "badmsg" : tok.ok ? "okmsg" : ""}">${esc(tok.msg || "")}</div></div>`;
+}
+async function tokCall(body) {
+  const r = await fetch("/api/token", { method: "POST", cache: "no-store",
+    headers: { "Content-Type": "application/json", "X-Dashboard-Key": editKey }, body: JSON.stringify(body) });
+  const out = await r.json();
+  if (!out.ok) throw new Error(out.error || "HTTP " + r.status);
+  return out.result;
+}
+async function tokStart(account) {
+  if (tok && tok.busy) return;
+  if (tok && tok.url && tok.account !== account && !confirm(`Bỏ link đang mở cho ${tok.account}?`)) return;
+  tok = { account, busy: true, msg: "đang chạy claude setup-token… (tới ~45 giây)" }; renderTok();
+  try {
+    const out = await tokCall({ op: "start", account });
+    tok = { account, url: out.url, msg: `Link dùng được trong ${Math.round(out.expires_in_s / 60)} phút.` };
+  } catch (e) { tok = { account, bad: true, msg: e.message }; }
+  renderTok();
+}
+async function tokOp(op) {
+  if (!tok) return;
+  if (op === "close") { tok = null; renderTok(); return; }
+  const account = tok.account;
+  if (op === "cancel") {
+    tok = null; renderTok();
+    try { await tokCall({ op: "cancel", account }); } catch (e) {}
+    return;
+  }
+  const code = (($("tok-code") || {}).value || "").trim();
+  if (!code) { tok.bad = true; tok.msg = "Dán code trước."; renderTok(); return; }
+  tok.busy = true; tok.bad = false; tok.msg = "đang đổi code lấy token rồi chạy thử… (tới ~3 phút)"; renderTok();
+  try {
+    const out = await tokCall({ op: "code", account, code });
+    tok = { account, ok: out.ok, bad: !out.ok,
+      msg: `${out.ok ? "✓ Đã lưu" : "⚠ Đã lưu nhưng chạy thử lỗi"} token ${out.token} cho ${account}` +
+           `${out.test ? " · chạy thử: " + out.test : ""}${out.agents_json && out.agents_json.changed ? " · đã nối vào agents.json" : ""}` };
+    load(true);
+  } catch (e) { tok.busy = false; tok.bad = true; tok.msg = e.message; }
+  renderTok();
 }
 
 function renderReviews() {
@@ -930,6 +996,10 @@ document.addEventListener("click", (e) => {
   if (tk) { e.preventDefault(); openTask(tk.getAttribute("data-task")); return; }
   const ac = e.target.closest("[data-act]");
   if (ac && !ac.disabled) { doAction(ac.getAttribute("data-act")); return; }
+  const tb0 = e.target.closest("[data-tok]");
+  if (tb0 && !tb0.disabled) { tokStart(tb0.getAttribute("data-tok")); return; }
+  const to = e.target.closest("[data-tokop]");
+  if (to && !to.disabled) { tokOp(to.getAttribute("data-tokop")); return; }
   const c = e.target.closest("[data-copy]");
   if (c) {
     const text = c.getAttribute("data-copy");

@@ -17,6 +17,11 @@
   5. runs one tiny turn with the token alone to prove it works (skip: --no-test)
   6. removes the temporary config dir
 
+From the dashboard (button under each Claude account), the same flow runs WITHOUT a terminal:
+`web_start(account)` runs `claude setup-token` behind a pseudo-terminal (ConPTY on Windows) and returns
+the sign-in link; you open it (incognito, the RIGHT account), and `web_code(account, code)` pastes the
+code the browser shows, captures the token and does steps 3–6.
+
 The token is the agent's own auth: agent_runner passes it as CLAUDE_CODE_OAUTH_TOKEN, which wins over a
 dead CLAUDE_CONFIG_DIR login (verified 04/11). Log in with the RIGHT e-mail in the browser — the token
 does not say which account it belongs to.
@@ -239,6 +244,11 @@ def setup_one(account: str, test: bool) -> dict:
     if not TOKEN_RX.fullmatch(token or ""):
         return {"account": account, "ok": False,
                 "error": "không có token hợp lệ (phải là chuỗi sk-ant-oat01-… CLI in ra, KHÔNG phải code trình duyệt)"}
+    return finish(account, token, test)
+
+
+def finish(account: str, token: str, test: bool = True) -> dict:
+    """Steps 3–5 for a captured token: save, wire into agents.json, clear the bad-login mark, test."""
     path = save_token(account, token)
     wired = wire_account(account)
     agent_runner.clear_auth_bad(f"claude@{account}")
@@ -249,6 +259,121 @@ def setup_one(account: str, test: bool) -> dict:
     else:
         res["ok"] = True
     return res
+
+
+# ----------------------------------------------------------------------------- dashboard (no terminal)
+URL_RX = re.compile(r"https://claude\.ai/oauth/authorize\S*")
+WEB_SESSION_S = 15 * 60          # an unfinished sign-in is dropped after this
+_web = {}                        # account -> {"pty", "dir", "url", "at"}
+_web_lock = None
+
+
+def _lock():
+    global _web_lock
+    if _web_lock is None:
+        import threading
+        _web_lock = threading.Lock()
+    return _web_lock
+
+
+def _web_drop(account: str) -> None:
+    s = _web.pop(account, None)
+    if s:
+        try:
+            s["pty"].close()
+        finally:
+            shutil.rmtree(s["dir"], ignore_errors=True)
+
+
+def _web_gc(now: float) -> None:
+    for acct in [a for a, s in _web.items() if now - s["at"] > WEB_SESSION_S or not s["pty"].alive()]:
+        _web_drop(acct)
+
+
+def _sign_in_url(pty) -> str:
+    """The link from the OSC-8 hyperlink (raw screen) or the plain text, whichever shows first."""
+    raw = bytes(pty._buf).decode("utf-8", "replace")
+    m = re.search(r"\x1b\]8;[^;]*;(https://claude\.ai/oauth/authorize[^\x07\x1b]*)", raw)
+    if m:
+        return m.group(1)
+    m = URL_RX.search(pty.text())
+    return m.group(0) if m else ""
+
+
+def web_start(account: str, timeout: float = 45.0) -> dict:
+    """Start `claude setup-token` for an account behind a pseudo-terminal -> {"url"} to open in a browser."""
+    from agent_skill_toolkit.core.pty_session import PtySession
+    known = ((load_agents()[0].get("accounts") or {}).get("claude") or {})
+    if account not in known:
+        raise LookupError(f"'{account}' không có trong accounts.claude của agents.json")
+    with _lock():
+        _web_gc(time.time())
+        _web_drop(account)                                     # a new link replaces an unfinished one
+        d = tempfile.mkdtemp(prefix="claude-setup-token-")
+        env = _child_env(d)
+        env["BROWSER"] = "none"                                # [Unverified] whether the CLI honours it
+        try:
+            pty = PtySession([claude_bin(), "setup-token"], env=env, cols=PTY_COLUMNS)
+        except BaseException:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+        _web[account] = {"pty": pty, "dir": d, "url": "", "at": time.time()}
+    end = time.time() + timeout
+    while time.time() < end and pty.alive():
+        url = _sign_in_url(pty)
+        if url:
+            _web[account]["url"] = url
+            return {"account": account, "url": url, "expires_in_s": WEB_SESSION_S}
+        time.sleep(0.3)
+    tail = pty.text()[-300:]
+    with _lock():
+        _web_drop(account)
+    raise RuntimeError(f"`claude setup-token` không đưa ra link trong {int(timeout)} s. Màn hình cuối: {tail}")
+
+
+def web_code(account: str, code: str, test: bool = True, timeout: float = 90.0) -> dict:
+    """Paste the browser's code into the waiting `claude setup-token`, capture the token, save + wire + test."""
+    code = (code or "").strip()
+    if not code or len(code) > 512 or any(c in code for c in "\r\n\x1b"):
+        raise ValueError("code trống hoặc không hợp lệ — dán đúng code trang đăng nhập hiển thị")
+    if TOKEN_RX.fullmatch(code):
+        raise ValueError("đây là token, không phải code trình duyệt")
+    with _lock():
+        s = _web.get(account)
+        if not s or not s["pty"].alive():
+            _web_drop(account)
+            raise LookupError("phiên đăng nhập đã hết hoặc chưa bắt đầu — bấm sinh link lại")
+        pty = s["pty"]
+        before = len(pty.text())
+        pty.send(code)
+        time.sleep(0.3)
+        pty.send("\r")
+    end = time.time() + timeout
+    token = ""
+    while time.time() < end:
+        screen = pty.text()[before:]
+        token = extract_token(screen)
+        if token or not pty.alive() or "OAuth error" in screen:
+            break
+        time.sleep(0.5)
+    if not token:
+        token = extract_token(pty.text())
+    tail = " ".join(pty.text()[before:].split())[-300:]
+    with _lock():
+        _web_drop(account)
+    if not token:
+        raise RuntimeError(f"không nhận được token (code sai/hết hạn?). Màn hình cuối: {tail}")
+    try:
+        return finish(account, token, test)
+    except SystemExit as e:                                    # wire_account speaks to a terminal
+        raise RuntimeError(str(e))
+
+
+def web_cancel(account: str) -> dict:
+    with _lock():
+        had = account in _web
+        _web_drop(account)
+    return {"account": account, "cancelled": had}
 
 
 def cmd_setup(a) -> int:
