@@ -142,6 +142,18 @@ The validator enforces all of this; the note shows a "Đối chiếu vòng trư�
   round is the review that was posted (ASCII JSON); a terminal approve/reject saves on a fresh read of the job
   only if the payload is still the one shown.
   Design: `temp/codex/ocr-eval/FINAL.md` step 1.
+- **Evidence** (only when ws.json has `evidence` — flag `REVIEW_EVIDENCE=shadow|on`, from pstack "interrogate"):
+  a finding whose severity is in `evidence.require` (default `blocker:run,major:quote`) must prove itself with
+  `"evidence": [...]`: `{"kind": "quote", "text": "<code copied exactly>", "file", "line", "side"}` (file/line/side
+  default to the finding's; the machine looks it up with `git show <head|base>:<file>` within
+  `REVIEW_EVIDENCE_QUOTE_WINDOW` (10) lines) or `{"kind": "run", "cmd", "exit" (int, required), "output", "expect"}` (a failing test /
+  repro you ran in the worktree; `expect` = what the intent requires). quote < run: a blocker needs a run.
+  Unproven findings are NOT dropped — they send the review to a human (asymmetric verifier). Keep the real
+  severity: never lower it to dodge the rule. With `on`, malformed
+  evidence or a quote not found in the code fails `validate`; with `shadow` it is only reported (`validate` output
+  `evidence`). Mode + requirement are pinned at prepare (`evidence_mode`, `evidence_require`). Evidence is not posted
+  to GitLab, so it is not part of the approval hash; the approval preview shows a "🔎 Bằng chứng" line.
+  Run evidence is self-reported (not re-run yet). Never claim a run you did not do.
 - Put code identifiers in backticks (`` `@Test` ``, `` `findById` ``). Every `@` outside fenced code
   (the MR author included) gets an invisible word joiner after it when rendered, so a review never
   pings anyone; fenced code is posted byte-exact. Do not use raw HTML or `&…;` entities (they block

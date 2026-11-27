@@ -34,6 +34,7 @@ import time
 
 import review_common as rc
 import review_coverage
+import review_evidence
 
 GIT_TIMEOUT = 900
 
@@ -207,7 +208,7 @@ class AlreadyReviewed(RuntimeError):
 
 def _seen(job: dict) -> str:
     return json.dumps([job.get(k) for k in ("posted_rounds", "previous", "diff_refs", "status", "coverage_sha",
-                                            "coverage_mode")],
+                                            "coverage_mode", "evidence_mode", "evidence_require")],
                       sort_keys=True,
                       default=str)
 
@@ -418,6 +419,7 @@ def prepare(jid: str, with_merge: bool = False) -> dict:
                                         out=wt + ".codegraph.md"))
 
     previous_round = _write_prev(job, repo, wt, pid, iid, head)
+    evidence = review_evidence.pin()                # {} = off; read ONCE here and pinned on the job
     prev_tmp = (previous_round or {}).pop("tmp", None)
 
     ws = {
@@ -439,6 +441,8 @@ def prepare(jid: str, with_merge: bool = False) -> dict:
     }
     if coverage:                                    # flag off: ws.json exactly as before
         ws["coverage"] = {k: v for k, v in coverage.items() if k != "tmp"}
+    if evidence:                                    # flag off: ws.json exactly as before
+        ws["evidence"] = {"mode": evidence["evidence_mode"], "require": evidence["evidence_require"]}
     # written aside and published under the queue lock with the rest: a prepare that loses the race must not
     # leave its ws.json next to the winner's job (Codex ocr-eval step1 R2 #5)
     ws_tmp = f"{ws_json}.tmp-{gen or 'x'}-{os.getpid()}"
@@ -502,6 +506,9 @@ def prepare(jid: str, with_merge: bool = False) -> dict:
         else:                 # flag off: no key at all (job exactly as before)
             job.pop("coverage_sha", None)
             job.pop("coverage_mode", None)
+        job.pop("evidence_mode", None)          # review_evidence: the mode + requirement this review runs under
+        job.pop("evidence_require", None)
+        job.update(evidence)
         rc.log_event(job, "prepared", head=head[:8], files=len(files), new_commits=commits["new"])
         rc.save_job(job)
     rc.board_card(job, status="in-progress",
@@ -510,6 +517,7 @@ def prepare(jid: str, with_merge: bool = False) -> dict:
     return {k: ws[k] for k in ("job_id", "worktree", "diff_refs", "files_changed", "lines_added",
                                "lines_removed", "merge", "codegraph", "previous_round")} | {"ws_path": ws_json,
                                                             "coverage": ws.get("coverage"),
+                                                            "evidence": ws.get("evidence"),
                                                             "commits": {k: v for k, v in commits.items() if k != "list"}}
 
 

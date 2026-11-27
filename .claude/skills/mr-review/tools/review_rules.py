@@ -213,10 +213,20 @@ def evaluate(job: dict, note: str, inline_bodies: list, review=None) -> dict:
         if cov["mode"] == "on":                       # the mode pinned at prepare (review_coverage.job_mode)
             reasons += [f"coverage: {e}" for e in cov["errors"][:5]]
             reasons += [f"coverage: {g['path']} {g['status']}" for g in cov["gaps"][:10]]
+    ev = None
+    if review is not None:
+        import review_evidence
+        ev = review_evidence.evaluate(job, review)
+        if ev["mode"] == "on":                        # the mode pinned at prepare (review_evidence.job_mode)
+            reasons += [f"evidence: {e}" for e in ev["errors"][:5]]
+            reasons += [f"evidence: findings[{u['i']}] {u['severity']} unproven ({u['why']})"
+                        for u in ev["unproven"][:10]]
     passed = not reasons
     out = {"mode": m, "rules_passed": passed, "auto_post": passed and m == "auto", "reasons": reasons}
     if cov and cov["active"]:
         out["coverage"] = {k: cov[k] for k in ("mode", "errors", "gaps", "unverified")}
+    if ev and ev["active"]:
+        out["evidence"] = {k: ev[k] for k in ("mode", "require", "errors", "unproven")}
     return out
 
 

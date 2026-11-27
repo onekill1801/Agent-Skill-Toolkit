@@ -58,6 +58,7 @@ import time
 
 import review_common as rc
 import review_coverage
+import review_evidence
 import review_rounds
 import review_rules as rr
 
@@ -192,6 +193,9 @@ def validate(job: dict, review: dict) -> list:
     cov = review_coverage.evaluate(job, review)        # shadow: reported by `validate`, never an error
     if cov["mode"] == "on":
         errs += cov["errors"]
+    ev = review_evidence.evaluate(job, review)         # shadow: reported by `validate`, never an error
+    if ev["mode"] == "on":
+        errs += ev["errors"]
     return errs
 
 
@@ -539,6 +543,8 @@ def _preview(job: dict, review: dict) -> str:
     f = review.get("findings", [])
     top = "\n".join(f"{SEV_ICON[x['severity']]} {x['title']}" for x in f[:8])
     cov = review_coverage.summary_line(review_coverage.evaluate(job, review))
+    ev = review_evidence.summary_line(review_evidence.evaluate(job, review))
+    cov = "\n".join(x for x in (cov, ev) if x)
     return (f"Đăng review {job.get('project_path')}!{job['iid']} ({job.get('source_branch')} → "
             f"{job.get('target_branch')})?\n{VERDICT_ICON[review['verdict']]} — {_counts(f)}\n{top}\n"
             + (cov + "\n" if cov else "") +
@@ -668,6 +674,9 @@ def human_decide(job: dict, approved: bool) -> dict:
     cov = review_coverage.summary_line(review_coverage.evaluate(job, review))
     if cov:
         print("\n" + cov)
+    ev = review_evidence.summary_line(review_evidence.evaluate(job, review))
+    if ev:
+        print("\n" + ev)
     ans = input(f"\n{'APPROVE' if approved else 'REJECT'} THIS text for {job['id']} ({job.get('title', '')[:60]})? [y/N] ")
     if ans.strip().lower() not in ("y", "yes"):
         return {"job_id": job["id"], "changed": False}
@@ -1302,6 +1311,9 @@ def main(argv=None) -> int:
             cov = review_coverage.evaluate(job, review)
             if cov["active"]:            # shadow: the problems are shown here, not errors
                 out["coverage"] = {k: cov[k] for k in ("mode", "errors", "gaps", "unverified")}
+            ev = review_evidence.evaluate(job, review)
+            if ev["active"]:             # shadow: the problems are shown here, not errors
+                out["evidence"] = {k: ev[k] for k in ("mode", "require", "errors", "unproven")}
             rc.pc.emit(out)
             return 0 if not errs else 1
         if a.cmd == "render":
