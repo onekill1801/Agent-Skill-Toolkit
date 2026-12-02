@@ -157,7 +157,7 @@ def send_text(group_id, content, group_type=None, sender_id=None, timeout=10,
     try:
         ws = ws_client.WebSocket(
             config.ws_url(),
-            subprotocols=[tokens.ensure_fresh()],
+            subprotocols=tokens.ws_subprotocols(),
             origin=config.web_origin(),
             timeout=timeout,
             verify=config.verify_ssl(),
@@ -212,7 +212,7 @@ def recall_message(group_id, message_id_inc, sender_id=None, timeout=10) -> dict
         "senderId": sender_id,
         "metadata": {"allDelete": {"refs": [{"refId": int(message_id_inc)}]}},
     }}
-    ws = ws_client.WebSocket(config.ws_url(), subprotocols=[config.ws_token()],
+    ws = ws_client.WebSocket(config.ws_url(), subprotocols=tokens.ws_subprotocols(config.ws_token()),
                              origin=config.web_origin(), timeout=timeout,
                              verify=config.verify_ssl())
     try:
