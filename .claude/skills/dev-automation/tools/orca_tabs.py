@@ -108,7 +108,8 @@ def tab_command(tab: dict) -> str:
 def list_tabs(cfg: dict) -> dict:
     alive = running(_cmdlines())
     return {"config": config_path(), "worktree": cfg["worktree"],
-            "tabs": [{"name": t["name"], "running": t["name"] in alive} for t in cfg["tabs"]]}
+            "tabs": [{"name": t["name"], "running": t["name"] in alive,
+                      **({"disabled": True} if t.get("disabled") else {})} for t in cfg["tabs"]]}
 
 
 def ensure(cfg: dict, dry_run: bool = False) -> dict:
@@ -117,6 +118,8 @@ def ensure(cfg: dict, dry_run: bool = False) -> dict:
     alive = running(_cmdlines())
     opened, failed = [], []
     for t in cfg["tabs"]:
+        if t.get("disabled"):   # kept in the file but never (re)opened — JSON has no comments
+            continue
         if t["name"] in alive:
             continue
         if dry_run:
@@ -127,7 +130,8 @@ def ensure(cfg: dict, dry_run: bool = False) -> dict:
             opened.append({"name": t["name"], "handle": (res.get("terminal") or {}).get("handle")})
         except orca.OrcaError as e:
             failed.append({"name": t["name"], "code": e.code, "message": e.message})
-    out = {"orca": "ready", "running": sorted(alive & {t["name"] for t in cfg["tabs"]}), "opened": opened}
+    out = {"orca": "ready", "running": sorted(alive & {t["name"] for t in cfg["tabs"]}), "opened": opened,
+           "disabled": [t["name"] for t in cfg["tabs"] if t.get("disabled")]}
     if failed:
         out.update(error=True, failed=failed)
     return out
