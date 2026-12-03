@@ -628,7 +628,7 @@ def run(interval_min, push_telegram, atask_list=None):
     try:
         while True:
             try:
-                ws = ws_client.WebSocket(config.ws_url(), subprotocols=[tokens.ensure_fresh()],
+                ws = ws_client.WebSocket(config.ws_url(), subprotocols=tokens.ws_subprotocols(),
                                          origin=config.web_origin(), timeout=20,
                                          verify=config.verify_ssl())
                 print(f"[{_now()}] connected.")

@@ -197,7 +197,7 @@ def run(reply_mode, idle_ping=20):
 
     while True:
         try:
-            ws = ws_client.WebSocket(config.ws_url(), subprotocols=[tokens.ensure_fresh()],
+            ws = ws_client.WebSocket(config.ws_url(), subprotocols=tokens.ws_subprotocols(),
                                      origin=config.web_origin(), timeout=idle_ping,
                                      verify=config.verify_ssl())
             print(f"[{_now()}] connected.")

@@ -85,7 +85,18 @@ def is_expiring(jwt: str, buffer_sec: int = 300) -> bool:
 
 
 def device_id() -> str:
-    return decode(current_access()).get("data", {}).get("device", {}).get("deviceId", "")
+    """x-device-id header. Keycloak-era web tokens (12/2026) don't carry it: take FCHAT_DEVICE_ID
+    (the web client's localStorage.deviceId), else the old token claim data.device.deviceId."""
+    return (config.get("FCHAT_DEVICE_ID").strip()
+            or decode(current_access()).get("data", {}).get("device", {}).get("deviceId", ""))
+
+
+def ws_subprotocols(token: str = None) -> list:
+    """Sec-WebSocket-Protocol for the realtime socket. Since the Keycloak login (12/2026) the web
+    client sends `bearer, <jwt>, x-device-id, <id>`; without a device id fall back to the old `<jwt>`."""
+    tok = token if token is not None else ensure_fresh()
+    dev = device_id()
+    return ["bearer", tok, "x-device-id", dev] if dev else [tok]
 
 
 def _ssl_ctx():
@@ -105,6 +116,8 @@ def refresh(verbose: bool = True) -> dict:
     rt = current_refresh()
     if not rt:
         return {"error": True, "message": "no refresh token; set FCHAT_REFRESH_TOKEN in .env"}
+    if "/realms/" in str(decode(rt).get("iss", "")):
+        return _refresh_keycloak(rt, verbose)
 
     url = f"{config.base_url()}/auth/refresh-tokens"
     body = json.dumps({"refreshToken": rt}).encode("utf-8")
@@ -116,6 +129,8 @@ def refresh(verbose: bool = True) -> dict:
         "Origin": config.web_origin(),
         "Referer": config.web_origin() + "/",
     }
+    if device_id():
+        headers["x-device-id"] = device_id()
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, context=_ssl_ctx()) as resp:
@@ -144,6 +159,38 @@ def refresh(verbose: bool = True) -> dict:
     _save(access, new_rt)
     if verbose:
         print("[OK] token refreshed; cache updated.", file=sys.stderr)
+    return {"access_token": access, "refresh_token": new_rt}
+
+
+def _refresh_keycloak(rt: str, verbose: bool = True) -> dict:
+    """Since 12/2026 FChat web logs in through Keycloak (client cvx-device, public): the old
+    /auth/refresh-tokens answers 401 — refresh with the standard OIDC refresh_token grant at the
+    token's issuer. Verified 01/12/2026: access 30 days, refresh rotated (single use → save at once)."""
+    import urllib.parse
+    claims = decode(rt)
+    url = claims["iss"].rstrip("/") + "/protocol/openid-connect/token"
+    body = urllib.parse.urlencode({"grant_type": "refresh_token", "client_id": claims.get("azp") or "cvx-device",
+                                   "refresh_token": rt}).encode()
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, context=_ssl_ctx(), timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        txt = ""
+        try:
+            txt = e.read().decode("utf-8")
+        except Exception:
+            pass
+        return {"error": True, "status": e.code, "message": txt or str(e)}
+    except urllib.error.URLError as e:
+        return {"error": True, "status": 0, "message": str(e.reason)}
+    access, new_rt = data.get("access_token"), data.get("refresh_token") or rt
+    if not access:
+        return {"error": True, "message": f"no access_token in Keycloak response: {sorted(data)}"}
+    _save(access, new_rt)
+    if verbose:
+        print("[OK] token refreshed (Keycloak); .env updated.", file=sys.stderr)
     return {"access_token": access, "refresh_token": new_rt}
 
 
