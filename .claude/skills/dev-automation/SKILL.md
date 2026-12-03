@@ -5,7 +5,8 @@ description: >
   fix bugs, implement features, create merge requests, and notify testers.
   Trigger phrases: "review MR", "check merge request", "fix bug", "fix task",
   "implement task", "new feature", "notify tester", "deploy to dev",
-  "read Azure task", "list my tasks".
+  "read Azure task", "list my tasks", "changelog", "release notes", "what's changed",
+  "ghi changelog", "tổng hợp thay đổi bản deploy".
 ---
 
 # Dev Automation Skill
@@ -29,6 +30,7 @@ The agent MUST read the tool source before first use to understand function sign
 | `tools/azure_devops.py` | Azure DevOps Work Items API — read tasks, update state, add comments |
 | `tools/gitlab_api.py` | GitLab API — branches, merge requests (create/update/merge), diffs, comments, `whoami`, `my-review-mrs` |
 | `tools/mr_watch.py` | Poll GitLab for MRs assigned to me → auto-launch a Claude review (Workflow 5) |
+| `tools/changelog.py` | CHANGELOG chuẩn Keep a Changelog cho mọi repo trong registry (phiên bản = tag build prod*, `[Unreleased]`); `watch` tự sinh lại khi nhánh release/tag đổi (timer `agentkit-changelog`) |
 | `tools/notifier.py` | Send formatted notifications via Azure DevOps comments |
 
 ## Workflows
@@ -140,6 +142,7 @@ When the user makes a request, match it to the correct workflow:
 | "list my tasks" / "show assigned tasks" | Direct call | `python azure_devops.py list` |
 | "list open MRs" | Direct call | `python gitlab_api.py list-mrs` |
 | "auto review MR" / "watch my MRs" / "review MR gắn tên tôi" | Workflow 5 | `python mr_watch.py` |
+| "changelog" / "release notes" / "what's changed" / "bản deploy có gì mới" | Direct call | `python changelog.py config\|generate --project P [--write]` · tự động: `changelog.py watch` + `install-timer` |
 
 ## Slash Commands (explicit invocation)
 

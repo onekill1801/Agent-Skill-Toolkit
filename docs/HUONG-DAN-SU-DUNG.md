@@ -98,6 +98,18 @@ Tình trạng: `python $T/dev-automation/tools/daemon_common.py status`.
 ```powershell
 setx CLAUDE_CODE_PLUGIN_DIRS "D:\Claude-cli\Agent-Skill-Toolkit"
 ```
+Ubuntu/macOS: thêm vào `~/.bash_profile` (shell Orca chạy `--rcfile` riêng, chỉ nạp `~/.bash_profile` nếu có — không nạp `~/.bashrc`; không có thì `~/.profile`) và `~/.bashrc` — **nối** vào giá trị sẵn có (Orca tự đặt biến này trỏ plugin
+agent-view của nó; ghi đè sẽ làm mất plugin Orca). Danh sách ngăn bằng `:` (`;` trên Windows), đã kiểm bằng `claude plugin list`:
+```bash
+_ASK_DIR="$HOME/Desktop/Code/tools/Agent-Skill-Toolkit"   # đường dẫn toolkit trên máy
+case ":${CLAUDE_CODE_PLUGIN_DIRS-}:" in
+  *":$_ASK_DIR:"*) ;;
+  "::") export CLAUDE_CODE_PLUGIN_DIRS="$_ASK_DIR" ;;
+  *) export CLAUDE_CODE_PLUGIN_DIRS="$CLAUDE_CODE_PLUGIN_DIRS:$_ASK_DIR" ;;
+esac
+unset _ASK_DIR
+export TOOLKIT_GUARD_ASK="${TOOLKIT_GUARD_ASK:-off}"
+```
 Claude nạp toolkit **tại chỗ** (không sao chép) nên commit mới có hiệu lực ở phiên kế tiếp. Ở chính gốc toolkit
 plugin tự tắt (không nạp trùng, hook không hỏi hai lần). Gọi tool: `python D:\Claude-cli\Agent-Skill-Toolkit\agentkit.py <tool>`;
 trong repo/worktree đã khai registry thì bỏ được `--project` (tool tự nhận từ thư mục hiện tại; `workspace where` để xem).
