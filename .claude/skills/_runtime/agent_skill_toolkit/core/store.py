@@ -70,7 +70,8 @@ create table if not exists usage (
 """
 # columns added after the first release of the schema (ALTER for existing databases)
 _MIGRATIONS = {"tasks": {"lease_token": "text", "resource": "text", "parent": "text"},
-               "checkpoints": {"input_key": "text", "valid": "integer default 1"}}
+               "checkpoints": {"input_key": "text", "valid": "integer default 1"},
+               "usage": {"tokens_cache": "integer", "cost_usd": "real"}}
 
 
 DEP_BLOCK = "dependency "     # last_error prefix of a task blocked because a dependency cannot finish

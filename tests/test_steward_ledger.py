@@ -56,10 +56,12 @@ class TestAddDedupe(Base):
 
     def test_closed_item_seen_again_reopens_and_counts(self):
         a = self.add(fingerprint="log:Y")
-        self.lg.apply(L.new_op("status", "agent", item_id=a["id"], to="closed", reason="fixed"))
+        self.lg.apply(L.new_op("status", "agent", item_id=a["id"], to="closed", reason="fixed", code="fixed"))
+        self.assertEqual(self.lg.get(a["id"])["close_code"], "fixed")
         b = self.add(fingerprint="log:Y")
         self.assertTrue(b["reopened"])
         self.assertEqual(self.lg.get(a["id"])["status"], "reopened")
+        self.assertEqual(self.lg.get(a["id"])["close_code"], "")           # reopened: no longer "fixed"
         self.assertEqual(self.lg.budget(a["id"])["auto_reopens"]["used"], 1)
 
     def test_same_uuid_is_applied_once(self):
@@ -107,6 +109,22 @@ class TestStatus(Base):
         with mock.patch.dict(os.environ, {"TOOLKIT_HEADLESS": "1"}), self.assertRaises(PermissionError):
             with self.H():
                 pass
+
+    def test_closing_needs_a_close_code(self):                            # §14: false alarms are counted by it
+        i = self.add()["id"]
+        with self.assertRaises(L.LedgerError):
+            self.lg.apply(L.new_op("status", "agent", item_id=i, to="closed", reason="x"))
+        with self.assertRaises(L.LedgerError):
+            self.lg.apply(L.new_op("status", "agent", item_id=i, to="closed", reason="x", code="nope"))
+        self.lg.apply(L.new_op("status", "agent", item_id=i, to="closed", reason="log cũ", code="not_a_bug"))
+        self.assertEqual(self.lg.get(i)["close_code"], "not_a_bug")
+        self.assertEqual(self.lg.events(i)[-1]["data"]["code"], "not_a_bug")
+
+    def test_wontfix_defaults_its_code(self):
+        i = self.add()["id"]
+        with human.web_decision("human:test"):
+            self.lg.apply(L.new_op("status", "human:test", item_id=i, to="wontfix", reason="chấp nhận"))
+        self.assertEqual(self.lg.get(i)["close_code"], "wontfix")
 
     def test_closing_needs_reason(self):
         i = self.add()["id"]

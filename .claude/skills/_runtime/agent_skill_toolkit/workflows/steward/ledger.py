@@ -38,6 +38,8 @@ ENVS = ("", "dev", "sandbox", "prod")
 OPEN = ("new", "triaged", "planned", "coding", "in_review", "merged", "deployed", "verified", "reopened",
         "blocked", "needs_human")
 TERMINAL = ("closed", "wontfix")
+# WHY an item ended — the toolkit's own metrics (§14) count false alarms (not_a_bug / duplicate) by it
+CLOSE_CODES = ("fixed", "not_a_bug", "duplicate", "obsolete", "handed_off", "wontfix")
 STATUSES = OPEN + TERMINAL
 _WORK = ("new", "triaged", "planned", "reopened")
 TRANSITIONS = {
@@ -66,7 +68,8 @@ create table if not exists items (
   fingerprint text not null default '', source text not null default '', severity text not null default 'S3',
   env text not null default '', status text not null default 'new', root_id text not null,
   owner text not null default '', data text not null default '{}', seen_count integer not null default 1,
-  created real not null, updated real not null, last_seen real not null, closed real);
+  created real not null, updated real not null, last_seen real not null, closed real,
+  close_code text not null default '');
 create index if not exists items_project on items(project, status);
 create index if not exists items_fp on items(project, fingerprint);
 create table if not exists events (
@@ -193,6 +196,9 @@ class Ledger:
                 for stmt in (s.strip() for s in SCHEMA.split(";")):
                     if stmt:
                         self.db.execute(stmt)
+                have = {r[1] for r in self.db.execute("pragma table_info(items)")}
+                if "close_code" not in have:                   # ledgers made before §14
+                    self.db.execute("alter table items add column close_code text not null default ''")
 
     def close(self):
         self.db.close()
@@ -372,7 +378,7 @@ class Ledger:
                 cols = {"seen_count": it["seen_count"] + 1, "last_seen": now}
                 reopened = it["status"] in TERMINAL
                 if reopened:
-                    cols.update(status="reopened", closed=None)
+                    cols.update(status="reopened", closed=None, close_code="")
                     self._bump(it["root_id"], "auto_reopens", hard=False)
                 if SEVERITIES.index(sev) < SEVERITIES.index(it["severity"]):
                     cols["severity"] = sev                      # a worse sighting raises the severity
@@ -427,10 +433,15 @@ class Ledger:
         if it.get("updated") is not None and op.get("expected_updated") not in (None, "") \
                 and abs(float(op["expected_updated"]) - float(it["updated"])) > 1e-6:
             raise RuntimeError("item changed meanwhile — reload")
-        cols = {"status": to, "closed": time.time() if to in TERMINAL else None}
+        code = ""
+        if to in TERMINAL:
+            code = str(op.get("code") or ("wontfix" if to == "wontfix" else "")).strip()
+            if code not in CLOSE_CODES:
+                raise LedgerError(f"{frm} → {to} needs a close code: one of {CLOSE_CODES}")
+        cols = {"status": to, "closed": time.time() if to in TERMINAL else None, "close_code": code}
         self._touch(it["id"], **cols)
-        self._event(op, it["id"], frm=frm, to=to, reason=reason[:1000], forced=forced)
-        return {"id": it["id"], "from": frm, "to": to, "forced": forced}
+        self._event(op, it["id"], frm=frm, to=to, reason=reason[:1000], forced=forced, code=code)
+        return {"id": it["id"], "from": frm, "to": to, "forced": forced, "code": code}
 
     def _op_severity(self, op: dict) -> dict:
         it = self._need(op.get("item_id"))

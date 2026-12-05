@@ -71,7 +71,8 @@ API_TIMEOUT = 300
 # dropped entirely when no model is given). Flags verified against each CLI --help.
 CLI_PRESETS = {
     "claude": {
-        "argv": ["claude", "-p", "--model", "{model}", "--dangerously-skip-permissions"],
+        # json: the answer is in "result", with usage + cost for accounting (_claude_json)
+        "argv": ["claude", "-p", "--output-format", "json", "--model", "{model}", "--dangerously-skip-permissions"],
         "default_model": "sonnet",
         "prompt_via": "stdin",
     },
@@ -198,8 +199,33 @@ def _build_argv(argv_tmpl: list, model: str, prompt: str, prompt_via: str) -> li
     return argv
 
 
+def _claude_json(out: str, meter: dict = None) -> str:
+    """`claude -p --output-format json` -> the answer text; usage/cost go into `meter`. Not JSON (an
+    older CLI, a wrapper) -> the raw text, unmeasured. is_error -> a failure classified on its text."""
+    try:
+        j = json.loads(out)
+    except ValueError:
+        return out
+    if not isinstance(j, dict) or "result" not in j:
+        return out
+    u = j.get("usage") or {}
+    if meter is not None and u:
+        meter.update({"tokens_in": int(u.get("input_tokens") or 0),
+                      "tokens_out": int(u.get("output_tokens") or 0),
+                      "tokens_cache": int(u.get("cache_creation_input_tokens") or 0)
+                      + int(u.get("cache_read_input_tokens") or 0)})
+        if j.get("total_cost_usd") is not None:
+            meter["cost_usd"] = float(j["total_cost_usd"])
+    text = str(j.get("result") or "").strip()
+    if j.get("is_error"):
+        raise _cli_failure(f"CLI 'claude' reported an error: {text[-400:]}", text)
+    if not text:
+        raise _cli_failure("CLI 'claude' returned an empty result.", out[-400:])
+    return text
+
+
 def _run_cli(prompt, system, backend, model, cmd_template, prompt_via, timeout,
-             cwd=None, env_extra=None, read_only=False) -> str:
+             cwd=None, env_extra=None, read_only=False, meter=None) -> str:
     if read_only and (cmd_template or backend not in ("claude", "codex")):
         raise AgentRunError(f"backend {backend!r} has no enforceable read-only mode",
                             {"retry_other_backend": True})
@@ -237,6 +263,8 @@ def _run_cli(prompt, system, backend, model, cmd_template, prompt_via, timeout,
     out = (proc.stdout or "").strip()
     if not out:
         raise _cli_failure(f"CLI '{argv[0]}' returned empty stdout.", proc.stderr or "")
+    if backend == "claude" and not cmd_template:
+        return _claude_json(out, meter)
     return out
 
 
@@ -299,7 +327,7 @@ def _post_with_deadline(url: str, body: bytes, headers: dict, seconds: float) ->
     return int(out["status"]), out.get("headers") or {}, base64.b64decode(out["body"])
 
 
-def _run_api(prompt, system, model, max_tokens, timeout) -> str:
+def _run_api(prompt, system, model, max_tokens, timeout, meter=None) -> str:
     api_key = config.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise AgentRunError("backend 'api' needs ANTHROPIC_API_KEY; use --backend claude "
@@ -322,6 +350,11 @@ def _run_api(prompt, system, model, max_tokens, timeout) -> str:
         raise AgentRunError(f"Claude API returned non-JSON: {raw[:200]!r}")
     if data.get("stop_reason") == "refusal":
         raise AgentRunError(f"model refusal: {data.get('stop_details')}")
+    u = data.get("usage") or {}
+    if meter is not None and u:
+        meter.update({"tokens_in": int(u.get("input_tokens") or 0), "tokens_out": int(u.get("output_tokens") or 0),
+                      "tokens_cache": int(u.get("cache_creation_input_tokens") or 0)
+                      + int(u.get("cache_read_input_tokens") or 0)})
     parts = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
     return "\n".join(p for p in parts if p).strip()
 
@@ -361,13 +394,13 @@ def _charged_turn(backend, model, role, timeout, notes, fn, account=""):
                 raise AgentQuotaError(str(b), {"kind": "quota", "resume_at": b.resume_at,
                                                "retry_other_backend": False})
             raise AgentBudgetError(str(b), {"kind": "budget", "retry_other_backend": False})
-    t0 = time.time()
+    t0, meter = time.time(), {}
     try:
-        return fn(model, float(res["timeout"]))           # fractional, never rounded up
+        return fn(model, float(res["timeout"]), meter)    # fractional, never rounded up
     finally:
         try:
             with store_mod.Store() as st:
-                usage_mod.settle(st, res["row"], round(time.time() - t0, 1))
+                usage_mod.settle(st, res["row"], round(time.time() - t0, 1), meter)
         except Exception:  # noqa: BLE001 — accounting failure keeps the worst case, never hides output
             pass
 
@@ -395,10 +428,10 @@ def run_turn(prompt: str, *, system: str = None, backend: str = "claude",
     eff = _effective_model(backend, model, cmd_template)
     if backend == "api":
         return _charged_turn(backend, eff, role, timeout, notes,
-                             lambda m, t: _run_api(prompt, system, m, max_tokens, t), account)
+                             lambda m, t, mt: _run_api(prompt, system, m, max_tokens, t, meter=mt), account)
     return _charged_turn(backend, eff, role, timeout, notes,
-                         lambda m, t: _run_cli(prompt, system, backend, m, cmd_template, prompt_via, t,
-                                               cwd=cwd, env_extra=env_extra, read_only=read_only),
+                         lambda m, t, mt: _run_cli(prompt, system, backend, m, cmd_template, prompt_via, t,
+                                                   cwd=cwd, env_extra=env_extra, read_only=read_only, meter=mt),
                          account)
 
 

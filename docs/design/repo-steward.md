@@ -341,3 +341,31 @@ Hướng đơn giản hoá đề xuất (chưa debate):
 - (b) **Tự merge chỉ khi kiểm được cấu hình server** (semi-linear/ff + tắt auto-rebase) trước mỗi merge; không thì
   "đủ điều kiện ⇒ bạn bấm một chạm". Rebase nhánh dùng `--force-with-lease` trên head đã đọc + mọi commit bị thay
   phải của bot (Fable P2).
+
+## 14. Đo và giám sát chính toolkit (05/12, yêu cầu người dùng)
+
+Toolkit là một project trong sổ (`project=toolkit`): vấn đề của nó đi đúng luồng ⓪ → ① → ② như etask.
+Đo bằng code cố định (không LLM), đọc từ dữ liệu đã có; LLM chỉ đọc báo cáo để đề xuất cải tiến.
+
+| Nhóm | Chỉ số | Nguồn |
+|---|---|---|
+| Hiệu quả | thời gian phát hiện → verified; % việc xong không cần người; số lần người can thiệp / việc | `ledger.db events` (`by` = agent / human) |
+| Chất lượng sửa | tỷ lệ mở lại sau verified; lỗi prod quay lại sau MR do toolkit tạo | ledger `auto_reopens`, fingerprint |
+| Chất lượng phát hiện | báo nhầm = việc đóng với lý do `not_a_bug` / `duplicate` | ledger — CẦN mã lý do đóng |
+| Chất lượng review | finding bị người bác / chấp nhận; lỗi lọt qua review | `feedback.py`, `review.json`, luật auto-post (shadow) |
+| Debate | số vòng tới ACCEPT; % debate dừng do quá 3 vòng | `temp/codex/*` → cần ghi kết quả vào store |
+| Chi phí | token, giây, số lần gọi theo vai trò / model / tài khoản; chi phí trên mỗi việc verified | `toolkit.db usage` |
+| Độ tin cậy | daemon restart / fatal; task failed / blocked; dừng do hết quota | `daemon_health.jsonl`, `toolkit.db events` |
+
+Vòng lặp: job hằng tuần (không token) tính chỉ số → `work/metrics/toolkit/<tuần>.json` → luật ngưỡng
+(vd báo nhầm > 30 %, mở lại > 15 %, chi phí / việc tăng > 50 % so tuần trước) → `issues add --project toolkit`
+→ agent đề xuất cải tiến (làn đề xuất `proposals.py`) → người quyết. Màn `/steward` thêm thẻ chỉ số toolkit.
+
+Số nền đo 05/12 từ dữ liệu có sẵn (30/10 → 04/12):
+- 357 task (346 review_mr done, 3 failed, 7 cancelled); 99 lần blocked; 8 failed_attempt.
+- `usage`: 1.654 bước + 274 lần gọi agent được ghi, nhưng **tokens_in/tokens_out đều NULL** ⇒ chưa đo được chi phí.
+- `daemon_health`: 330 transient, 5 fatal, 177 reload.
+- `feedback.py`: 1 bản ghi ⇒ vòng học từ can thiệp người gần như chưa dùng.
+
+Lộ trình: **S1-M** chạy song song S1: (a) ghi token vào `usage`, (b) mã lý do đóng trong ledger,
+(c) job tuần + snapshot, (d) thẻ chỉ số trên `/steward`, (e) luật ngưỡng → việc `toolkit`.

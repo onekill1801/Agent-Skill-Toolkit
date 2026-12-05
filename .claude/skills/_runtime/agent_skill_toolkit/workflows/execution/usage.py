@@ -161,7 +161,11 @@ def reserve(st, task_id: str, step: str, backend: str, model: str, timeout: floa
     return {"row": cur.lastrowid, "timeout": timeout}
 
 
-def settle(st, row: int, seconds: float) -> None:
+def settle(st, row: int, seconds: float, meter: dict = None) -> None:
     """Replace the worst case by the REAL duration — even if it ran over (accounting tells the truth;
-    the hard stop is the turn's deadline — Codex F.11 R2)."""
-    st.db.execute("update usage set seconds=? where id=?", (float(seconds), int(row)))
+    the hard stop is the turn's deadline — Codex F.11 R2). `meter` = what the backend reported
+    ({tokens_in, tokens_out, tokens_cache, cost_usd}); absent keys stay NULL (= not measured, not 0)."""
+    m = meter or {}
+    st.db.execute("update usage set seconds=?, tokens_in=?, tokens_out=?, tokens_cache=?, cost_usd=? where id=?",
+                  (float(seconds), m.get("tokens_in"), m.get("tokens_out"), m.get("tokens_cache"),
+                   m.get("cost_usd"), int(row)))

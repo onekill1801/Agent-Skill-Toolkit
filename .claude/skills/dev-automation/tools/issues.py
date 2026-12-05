@@ -7,7 +7,8 @@ work/steward/ledger.db ($STEWARD_LEDGER). Nothing here talks to GitLab / Jenkins
     python issues.py list [--project P] [--status open|all|<s1,s2>] [--kind issue|feature] [--json]
     python issues.py show <id>
     python issues.py note <id> "text"                 python issues.py evidence <id> "text"
-    python issues.py status <id> <to> [--reason R]   # agents: only allowed moves; a human (TTY) may force
+    python issues.py status <id> <to> [--reason R] [--code fixed|not_a_bug|duplicate|obsolete|handed_off|wontfix]
+                                                     # agents: only allowed moves; a human (TTY) may force; close needs --code
     python issues.py severity <id> S2 [--reason R]
     python issues.py set <id> --field k=v ...        # owner, env, policy, branch, mrs/envs/... (JSON values ok)
     python issues.py link <a> <b> --rel same_root|blocks|related|duplicate   # agent: proposal; human: confirmed
@@ -131,6 +132,7 @@ def main(argv=None) -> int:
     p.add_argument("id")
     p.add_argument("to", choices=L.STATUSES)
     p.add_argument("--reason", default="")
+    p.add_argument("--code", default="", choices=("",) + L.CLOSE_CODES, help="required to close: why it ended")
     p = sub.add_parser("severity")
     p.add_argument("id")
     p.add_argument("severity", choices=L.SEVERITIES)
@@ -198,7 +200,7 @@ def main(argv=None) -> int:
                 cur = lg.get(a.id).get("status")
             if cur and a.to not in L.TRANSITIONS.get(cur, ()):     # a forced move is a human decision
                 by = _by(True, f"force {cur} → {a.to}")
-            return _submit(L.new_op("status", by, item_id=a.id, to=a.to, reason=a.reason))
+            return _submit(L.new_op("status", by, item_id=a.id, to=a.to, reason=a.reason, code=a.code))
         if a.cmd == "severity":
             return _submit(L.new_op("severity", _by(), item_id=a.id, severity=a.severity, reason=a.reason))
         if a.cmd == "set":

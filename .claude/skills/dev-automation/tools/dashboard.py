@@ -506,6 +506,24 @@ def do_token(body: dict) -> dict:
 STEWARD_ACTIONS = ("work", "status", "severity", "note", "link", "answer", "grant", "add", "set")
 
 
+def read_toolkit_metrics() -> dict:
+    """Latest weekly snapshot of the toolkit's own numbers (§14) — the headline only, never raises."""
+    from agent_skill_toolkit.workflows.steward import metrics as M
+    try:
+        m = M.latest()
+    except (OSError, ValueError):
+        return {}
+    if not m:
+        return {}
+    lg, st, dm, fb = (m.get(k) or {} for k in ("ledger", "store", "daemons", "feedback"))
+    return {"label": (m.get("window") or {}).get("label"), "until": (m.get("window") or {}).get("until"),
+            "false_alarm_rate": lg.get("false_alarm_rate"), "reopen_rate": lg.get("reopen_rate"),
+            "auto_share": lg.get("auto_share"), "lead_time_h_median": lg.get("lead_time_h_median"),
+            "agent_runs": st.get("agent_runs"), "cost_usd": st.get("cost_usd"),
+            "token_measured_share": st.get("token_measured_share"), "daemon_fatal": dm.get("fatal"),
+            "feedback_records": fb.get("records"), "alerts": m.get("alerts") or []}
+
+
 def read_steward(project: str = "", status: str = "open", kind: str = "") -> dict:
     """Read-only view of the ledger: items, open decisions, counts, writer. No ledger yet = empty."""
     from agent_skill_toolkit.workflows.steward import ledger as L
@@ -525,6 +543,8 @@ def read_steward(project: str = "", status: str = "open", kind: str = "") -> dic
                 "summary": lg.summary(project), "statuses": list(L.STATUSES), "open_statuses": list(L.OPEN),
                 "transitions": {k: list(v) for k, v in L.TRANSITIONS.items()}, "severities": list(L.SEVERITIES),
                 "rels": list(L.LINK_RELS), "budget_counters": list(L.BUDGET_LIMITS),
+                "close_codes": list(L.CLOSE_CODES), "terminal": list(L.TERMINAL),
+                "toolkit_metrics": read_toolkit_metrics(),
                 "writer": {**w, "is_writer": (not w["machine_id"]) or w["machine_id"] == w["me"]}}
     finally:
         lg.close()
@@ -562,7 +582,7 @@ def do_steward(body: dict) -> dict:
                           expected_updated=body.get("updated"))
         elif action == "status":
             op = L.new_op("status", by, item_id=iid, to=str(body.get("to") or ""), reason=reason,
-                          expected_updated=body.get("updated"))
+                          code=str(body.get("code") or ""), expected_updated=body.get("updated"))
         elif action == "severity":
             op = L.new_op("severity", by, item_id=iid, severity=str(body.get("severity") or ""), reason=reason)
         elif action == "note":

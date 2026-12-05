@@ -88,6 +88,7 @@ textarea { width: 100%; min-height: 60px; }
 </header>
 <main>
   <div class="kpis" id="kpis"></div>
+  <section class="card" id="tm-card" hidden><h2>Chỉ số toolkit <span class="count" id="tm-label"></span></h2><div class="kpis" id="tm"></div><div id="tm-alerts"></div></section>
   <section class="card"><h2>Cần bạn quyết <span class="count" id="dec-count"></span></h2><div id="decisions"></div></section>
   <section class="card"><h2>Bảng việc <span class="count" id="board-count"></span></h2><div class="board" id="board"></div></section>
   <section class="card"><h2>Thêm việc</h2>
@@ -109,6 +110,7 @@ textarea { width: 100%; min-height: 60px; }
 const COLS = [["Mới", ["new", "triaged", "reopened"]], ["Kế hoạch", ["planned"]], ["Đang sửa", ["coding"]],
   ["Review", ["in_review"]], ["Đã merge", ["merged"]], ["Đã deploy", ["deployed"]], ["Verified", ["verified"]],
   ["Chặn / cần bạn", ["blocked", "needs_human"]], ["Đã đóng", ["closed", "wontfix"]]];
+const CODE_VI = { fixed: "đã sửa", not_a_bug: "không phải lỗi (báo nhầm)", duplicate: "trùng việc khác", obsolete: "không còn liên quan", handed_off: "chuyển người khác", wontfix: "không sửa" };
 const ST_VI = { new: "mới", triaged: "đã phân loại", reopened: "mở lại", planned: "kế hoạch", coding: "đang sửa",
   in_review: "review", merged: "đã merge", deployed: "đã deploy", verified: "verified", blocked: "chặn",
   needs_human: "cần bạn", closed: "đóng", wontfix: "không sửa" };
@@ -155,6 +157,20 @@ function render() {
     ["S2", cnt((i) => i.severity === "S2"), cnt((i) => i.severity === "S2") ? "warn" : ""],
     ["Prod", cnt((i) => i.env === "prod"), ""], ["Cần bạn", cnt((i) => i.status === "needs_human") + (d.decisions || []).length, (d.decisions || []).length ? "warn" : ""],
     ["Tính năng", cnt((i) => i.kind === "feature"), ""]].map(([l, v, c]) => `<div class="kpi ${c}"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+  const tm = d.toolkit_metrics || {};
+  $("tm-card").hidden = !tm.label;
+  if (tm.label) {
+    const pct = (v) => (v === null || v === undefined ? "—" : Math.round(v * 100) + "%");
+    $("tm-label").textContent = `(${tm.label})`;
+    $("tm").innerHTML = [
+      ["Báo nhầm", pct(tm.false_alarm_rate), tm.false_alarm_rate > 0.3 ? "bad" : ""], ["Mở lại", pct(tm.reopen_rate), tm.reopen_rate > 0.15 ? "warn" : ""],
+      ["Tự xong", pct(tm.auto_share), ""], ["Tới verified (h)", tm.lead_time_h_median ?? "—", ""],
+      ["Lượt agent", tm.agent_runs ?? "—", ""], ["Chi phí USD", tm.cost_usd ?? "—", ""],
+      ["Có token", pct(tm.token_measured_share), tm.token_measured_share !== null && tm.token_measured_share < 0.9 ? "warn" : ""],
+      ["Daemon fatal", tm.daemon_fatal ?? "—", tm.daemon_fatal ? "bad" : ""], ["Feedback", tm.feedback_records ?? "—", ""]]
+      .map(([l, v, c]) => `<div class="kpi ${c}"><div class="v">${esc(String(v))}</div><div class="l">${l}</div></div>`).join("");
+    $("tm-alerts").innerHTML = (tm.alerts || []).map((a) => `<div class="meta">⚠ ${esc(a.title)} — ${esc(a.evidence)}</div>`).join("");
+  }
   const decs = d.decisions || [];
   $("dec-count").textContent = decs.length ? `(${decs.length})` : "";
   $("decisions").innerHTML = decs.length ? decs.map((x) => `<div class="dec">
@@ -207,6 +223,8 @@ async function openItem(id, quiet) {
       <div class="row">${allowed.map((s) => `<button data-to="${s}"${dis()}>→ ${esc(ST_VI[s] || s)}</button>`).join("")}</div>
       <div class="row"><select id="force-to"><option value="">ép sang…</option>${others.map((s) => `<option value="${s}">${esc(ST_VI[s] || s)}</option>`).join("")}</select>
         <input id="st-reason" placeholder="lý do (bắt buộc khi ép / đóng)" style="flex:1"><button id="force-go"${dis()}>Ép</button></div>
+      <div class="row">Khi đóng: <select id="st-code"><option value="">— vì sao kết thúc —</option>${(state.close_codes || []).map((c) => `<option value="${c}">${esc(CODE_VI[c] || c)}</option>`).join("")}</select>
+        ${it.close_code ? `<span class="meta">đã đóng vì: <b>${esc(CODE_VI[it.close_code] || it.close_code)}</b></span>` : ""}</div>
       <div class="row">Mức độ ${["S1", "S2", "S3", "S4"].map((s) => `<button data-sev="${s}" ${s === it.severity ? "disabled" : dis()}>${s}</button>`).join("")}</div>
     </div>
     <div class="box"><h4>Ghi chú</h4><textarea id="note"></textarea><div><button id="note-go"${dis()}>Lưu ghi chú</button></div></div>
@@ -229,7 +247,7 @@ async function openItem(id, quiet) {
 
 function evText(e) {
   const d = e.data || {};
-  if (e.op === "status") return `${d.frm} → ${d.to}${d.reason ? " — " + d.reason : ""}${d.forced ? " (ép)" : ""}`;
+  if (e.op === "status") return `${d.frm} → ${d.to}${d.code ? " [" + (CODE_VI[d.code] || d.code) + "]" : ""}${d.reason ? " — " + d.reason : ""}${d.forced ? " (ép)" : ""}`;
   if (e.op === "note") return d.text || "";
   if (e.op === "add") return d.created ? `tạo: ${d.title || ""}${d.evidence ? "\n" + (typeof d.evidence === "string" ? d.evidence : JSON.stringify(d.evidence)) : ""}` : `gặp lại${d.reopened ? " — mở lại" : ""}${d.evidence ? ": " + (typeof d.evidence === "string" ? d.evidence : JSON.stringify(d.evidence)) : ""}`;
   return JSON.stringify(d);
@@ -257,9 +275,9 @@ document.addEventListener("click", async (e) => {
   const op = t.closest("[data-open]");
   if (op) { e.preventDefault(); return openItem(op.dataset.open); }
   const upd = Number($("drawer").dataset.upd);
-  if (t.dataset.to) return act({ action: "status", id: current, to: t.dataset.to, reason: $("st-reason").value, updated: upd });
+  if (t.dataset.to) return act({ action: "status", id: current, to: t.dataset.to, reason: $("st-reason").value, code: $("st-code").value, updated: upd });
   if (t.dataset.sev) return act({ action: "severity", id: current, severity: t.dataset.sev, reason: $("st-reason").value });
-  if (t.id === "force-go") { if (!$("force-to").value) return toast("chọn trạng thái"); return act({ action: "status", id: current, to: $("force-to").value, reason: $("st-reason").value, updated: upd }); }
+  if (t.id === "force-go") { if (!$("force-to").value) return toast("chọn trạng thái"); return act({ action: "status", id: current, to: $("force-to").value, reason: $("st-reason").value, code: $("st-code").value, updated: upd }); }
   if (t.id === "note-go") return act({ action: "note", id: current, text: $("note").value });
   if (t.id === "lk-go") return act({ action: "link", id: current, b: $("lk-b").value.trim(), rel: $("lk-rel").value });
   if (t.id === "gr-go") return act({ action: "grant", id: current, counter: $("gr-c").value, n: Number($("gr-n").value), reason: $("gr-r").value });

@@ -132,7 +132,7 @@ class AttributionTest(unittest.TestCase):
                "roles": {"review": ["claude:sonnet@a"]}}
         seen = {}
 
-        def fake_cli(prompt, system, backend, model, tpl, via, timeout, cwd=None, env_extra=None, read_only=False):
+        def fake_cli(prompt, system, backend, model, tpl, via, timeout, cwd=None, env_extra=None, read_only=False, meter=None):
             seen["env"] = env_extra
             seen["slots"] = ACC.read_slots(AR.slots_dir())
             return "OK"
