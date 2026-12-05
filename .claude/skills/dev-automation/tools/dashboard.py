@@ -54,6 +54,7 @@ sys.path.insert(0, _HERE)
 import status as status_mod  # noqa: E402  (daemons / runs / queue / feedback readers)
 
 HTML_FILE = os.path.join(_HERE, "dashboard.html")
+STEWARD_HTML = os.path.join(_HERE, "steward.html")
 CACHE_S = 5                 # the worker rebuilds the snapshot at most this often (while someone watches)
 IDLE_S = 60                 # no request for this long: the worker stops polling
 ACCOUNTS_CACHE_S = 30       # `orca account list` is a subprocess: at most twice a minute
@@ -501,6 +502,95 @@ def do_token(body: dict) -> dict:
     raise ValueError("op phải là start | code | cancel")
 
 
+# ---------- steward ledger (docs/design/repo-steward.md §4, management screen) ----------
+STEWARD_ACTIONS = ("work", "status", "severity", "note", "link", "answer", "grant", "add", "set")
+
+
+def read_steward(project: str = "", status: str = "open", kind: str = "") -> dict:
+    """Read-only view of the ledger: items, open decisions, counts, writer. No ledger yet = empty."""
+    from agent_skill_toolkit.workflows.steward import ledger as L
+    try:
+        lg = L.Ledger(read_only=True)
+    except FileNotFoundError:
+        return {"exists": False, "items": [], "decisions": [], "projects": [], "summary": {}, "ledger": L.ledger_path()}
+    try:
+        st = None if status == "all" else (L.OPEN if status == "open" else tuple(status.split(",")))
+        items = lg.list(project, status=st, kind=kind, limit=1000)
+        projects = sorted({r["project"] for r in lg.summary()["rows"]})
+        decs = lg.decisions()
+        if project:
+            decs = [d for d in decs if not d["item_id"] or d["item_id"].startswith(project + "#")]
+        w = lg.writer()
+        return {"exists": True, "items": items, "decisions": decs, "projects": projects,
+                "summary": lg.summary(project), "statuses": list(L.STATUSES), "open_statuses": list(L.OPEN),
+                "transitions": {k: list(v) for k, v in L.TRANSITIONS.items()}, "severities": list(L.SEVERITIES),
+                "rels": list(L.LINK_RELS), "budget_counters": list(L.BUDGET_LIMITS),
+                "writer": {**w, "is_writer": (not w["machine_id"]) or w["machine_id"] == w["me"]}}
+    finally:
+        lg.close()
+
+
+def read_steward_item(item_id: str) -> dict:
+    from agent_skill_toolkit.workflows.steward import ledger as L
+    with L.Ledger(read_only=True) as lg:
+        return lg.show(item_id)
+
+
+def do_steward(body: dict) -> dict:
+    """A human decision on the ledger from the management screen (edit key checked by the caller).
+    Every change is one ledger op by 'human:dashboard'; the ledger itself enforces transitions, budgets
+    and decision revisions. On a machine that is not the writer the op goes to the outbox."""
+    from agent_skill_toolkit.core import human
+    from agent_skill_toolkit.workflows.steward import ledger as L
+    action = str(body.get("action") or "")
+    if action not in STEWARD_ACTIONS:
+        raise ValueError(f"unknown action {action!r}")
+    by = "human:dashboard"
+    iid = str(body.get("id") or "")
+    reason = str(body.get("reason") or "").strip()[:1000]
+    with human.web_decision(by):
+        if action == "grant":
+            try:
+                with L.Ledger() as lg:
+                    return lg.grant(iid, str(body.get("counter") or ""), int(body.get("n") or 0), by, reason)
+            except L.NotWriter as e:
+                raise RuntimeError("cấp ngân sách phải làm trên máy ghi của sổ — " + str(e)) from e
+            except L.LedgerError as e:
+                raise ValueError(str(e)) from e
+        if action == "work":                          # [Làm]: a human asks for this item to be worked on
+            op = L.new_op("status", by, item_id=iid, to="planned", reason=reason or "người dùng bấm [Làm]",
+                          expected_updated=body.get("updated"))
+        elif action == "status":
+            op = L.new_op("status", by, item_id=iid, to=str(body.get("to") or ""), reason=reason,
+                          expected_updated=body.get("updated"))
+        elif action == "severity":
+            op = L.new_op("severity", by, item_id=iid, severity=str(body.get("severity") or ""), reason=reason)
+        elif action == "note":
+            op = L.new_op("note", by, item_id=iid, text=str(body.get("text") or "")[:4000])
+        elif action == "link":
+            op = L.new_op("link", by, a=iid, b=str(body.get("b") or ""), rel=str(body.get("rel") or ""))
+        elif action == "answer":
+            op = L.new_op("answer", by, decision=str(body.get("decision") or ""), answer=str(body.get("answer") or ""),
+                          reason=reason, rev=body.get("rev"))
+        elif action == "set":
+            fields = body.get("fields")
+            if not isinstance(fields, dict):
+                raise ValueError("fields must be an object")
+            op = L.new_op("set", by, item_id=iid, fields=fields)
+        else:                                         # add
+            op = L.new_op("add", by, project=str(body.get("project") or ""), title=str(body.get("title") or ""),
+                          kind=str(body.get("kind") or "issue"), severity=str(body.get("severity") or "S3"),
+                          env=str(body.get("env") or ""), source="dashboard",
+                          evidence=str(body.get("evidence") or "") or None)
+            op = {k: v for k, v in op.items() if v is not None}
+        try:
+            return L.submit(op)
+        except L.LedgerError as e:
+            raise ValueError(str(e)) from e
+        except L.BudgetExhausted as e:
+            raise RuntimeError(str(e)) from e
+
+
 def collect() -> dict:
     """Build one snapshot now (the worker's job; also `snapshot` and tests)."""
     mod = sys.modules[__name__]
@@ -616,6 +706,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": False, "error": redact(f"{type(e).__name__}: {e}")[:300]})
         if path == "/api/repos":
             return self._json(200, {"ok": True, "data": _clean(read_repos())})
+        if path in ("/steward", "/steward.html"):
+            try:
+                with open(STEWARD_HTML, "rb") as f:
+                    return self._send(200, f.read(), "text/html; charset=utf-8")
+            except OSError:
+                return self._send(500, b"steward.html missing", "text/plain; charset=utf-8")
+        if path in ("/api/steward", "/api/steward/item"):
+            from urllib.parse import parse_qs
+            q = {k: v[0] for k, v in parse_qs(query).items()}
+            try:
+                data = (read_steward_item(q.get("id", "")) if path.endswith("/item")
+                        else read_steward(q.get("project", ""), q.get("status", "open"), q.get("kind", "")))
+                return self._json(200, {"ok": True, "data": _clean(data), "editable": bool(self.edit_key)})
+            except (LookupError, FileNotFoundError) as e:
+                return self._json(404, {"ok": False, "error": redact(str(e))[:300]})
+            except Exception as e:  # noqa: BLE001
+                return self._json(200, {"ok": False, "error": redact(f"{type(e).__name__}: {e}")[:300]})
         return self._send(404, b"not found", "text/plain; charset=utf-8")
 
     def _json(self, code: int, obj):
@@ -657,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
                 n -= len(self.rfile.read(min(n, 65536)) or b"x" * n)
         return None
 
-    POST_ROUTES = ("/api/settings", "/api/action", "/api/assign", "/api/token")
+    POST_ROUTES = ("/api/settings", "/api/action", "/api/assign", "/api/token", "/api/steward")
 
     def do_POST(self):  # noqa: N802
         raw = self._drain()
@@ -702,7 +809,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("body must be a JSON object")
-            out = {"/api/action": do_action, "/api/assign": do_assign, "/api/token": do_token}[path](body)
+            out = {"/api/action": do_action, "/api/assign": do_assign, "/api/token": do_token,
+                   "/api/steward": do_steward}[path](body)
         except PermissionError as e:
             return self._json(403, {"ok": False, "error": self._hint(redact(str(e)))[:600]})
         except LookupError as e:
