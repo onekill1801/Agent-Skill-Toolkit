@@ -240,3 +240,19 @@ Ký hiệu: ✅ xong + Codex đồng thuận · 🔁 đã code, đang review/s�
 | 8.3 | Task aTask (nháp → xác nhận) | 🟡 | (commit này) | ACCEPT (vòng 3) | `workflows/group_board/task.py` (nháp T-n → `xác nhận` chỉ người tạo nháp → giành thẻ bằng revision → `create_task`; idempotency = marker `[FChat T-n · nhóm G]` trong mô tả, lần thử trước ⇒ đối soát mọi trang trước khi tạo; 5xx/timeout ⇒ uncertain; `huỷ` chỉ nháp/lỗi; `xong` → hỏi lại → `xác nhận xong` ≤10′ → `complete_task`; claim kẹt >5′ phục hồi) + `integrations/atask.py` + list cho phép `work/task_lists.json` (mặc định #6 Task BE, `list: <mã>`) + người được giao chỉ từ danh bạ (FChat+aTask, id aTask duy nhất). S1 ✅ S2 ✅. Extension v1.8.0. Còn: 1 task thật do chủ nhóm xác nhận |
 | 8.4 | Deploy dev/sandbox + duyệt 4 mắt + ghim SHA | ⬜ | | | cần S1, S8 |
 | 8.5 | Extension bật lệnh; edit/pin nếu S4 | 🟡 | | | v1.6.0 (ngoài git): `boardBots` (thẻ chỉ từ bot), nhãn 🤖 Bot/Bạn, chế độ chủ nhóm (`@bot` tự thêm, duyệt qua Telegram), thẻ E + chip env, bỏ ô nhánh deploy, banner bot im lặng; golden `node tests/board.test.js` 6/6; bơm lên trang thật OK. Chưa bật lệnh mới (chờ bot) |
+
+---
+
+## 9. Vòng tự review → sửa → review lại cho MR của tôi ([`mr-autofix-loop.md`](mr-autofix-loop.md) v4.1)
+
+Quyết định người dùng 03/12: chỉ MR **tôi** yêu cầu review qua FChat + tác giả là tôi; đạt = hết blocker/major; sửa
+blocker+major+minor; build + test liên quan (CodeGraph hỏng → dừng); ≤3 vòng; báo FChat nhóm group_watch; ưu tiên
+đơn giản (cấm push sai / mất code / lặp vô hạn, chấp nhận trùng tin hiếm).
+
+| # | Việc | Trạng thái | Commit | Codex | Ghi chú |
+|---|---|---|---|---|---|
+| 9.0 | Thiết kế | ✅ | | r1–r3 REVISE → đơn giản hoá (luật 3 vòng) → r4 REVISE 4 điểm → r5: thiết kế chốt, 1 yêu cầu hiện thực (diff của bộ chọn test) | `temp/codex/mr-autofix/r{1..5}-out.md` |
+| 9.1 | Ledger + `tick` (quyết định thuần `decide`, shadow chỉ log) | 🟡 | (chưa commit) | r5 xem `decide` | `mr-review/tools/autofix.py`, `tests/test_autofix.py` 22 test; chỉ tính yêu cầu FChat sau lúc bật (`MR_AUTOFIX_SINCE`); xin review ≤2 lần/head, cách 10′, chờ khi review đang chạy; chạy shadow thật trên máy này OK |
+| 9.2 | Task `mr_autofix` tới verify + guard, không push (shadow) | ⬜ | | | bộ chọn test bọc `cg.py`: lỗi ≠ rỗng, kiểm exit code `git diff`, không cắt 50 |
+| 9.3 | push CAS + comment + enqueue + FChat (`on`) | ⬜ | | | |
+| 9.4 | Bật trên máy chạy review (Windows), thử 1 MR thật | ⬜ | | | |

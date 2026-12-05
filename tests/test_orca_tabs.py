@@ -54,6 +54,15 @@ class EnsureTest(unittest.TestCase):
         name = "'dashboard'" if os.name == "nt" else "dashboard"
         self.assertIn(f"--name {name} --no-reload -- python3 -u dashboard.py serve", cmd)
 
+    def test_disabled_tab_is_never_opened(self):
+        cfg = {**CFG, "tabs": [CFG["tabs"][0], {**CFG["tabs"][1], "disabled": True}]}
+        out = ot.ensure(cfg)
+        self.assertEqual(self.created, [])
+        self.assertEqual(out["disabled"], ["dashboard"])
+        tabs = {t["name"]: t for t in ot.list_tabs(cfg)["tabs"]}
+        self.assertTrue(tabs["dashboard"].get("disabled"))
+        self.assertNotIn("disabled", tabs["Coordinator"])
+
     def test_dry_run_opens_nothing(self):
         out = ot.ensure(CFG, dry_run=True)
         self.assertEqual(self.created, [])
