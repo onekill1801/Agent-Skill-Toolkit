@@ -6,6 +6,7 @@ So giờ mới nhất với NỀN = cùng giờ các ngày trước (cùng loạ
 
     python prod_detect.py run [--service S ...] [--apply] [--json]   # --apply: mỗi phát hiện -> việc trong sổ
                                                                       # (fingerprint cố định: gặp lại = gộp/mở lại)
+                                                                      # S1/S2 mới/tái phát -> Telegram (steward_notify)
     python prod_detect.py install-timer [--dry-run] | uninstall-timer # [WRITE máy] mỗi giờ phút :25 chạy run --apply
 """
 
@@ -33,6 +34,8 @@ def cmd_run(a):
         out["outbox"] = D.import_outbox_if_writer()
         out["backup"] = D.daily_backup()
         out["items"] = D.apply(res)
+        import steward_notify               # S1/S2 new or reopened -> Telegram now (STEWARD_NOTIFY=off to mute)
+        out["notified"] = steward_notify.notify_detections(res, out["items"])
     if a.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
@@ -47,6 +50,8 @@ def cmd_run(a):
     for it in out.get("items", []):
         tag = "mới" if it.get("created") else ("MỞ LẠI" if it.get("reopened") else "gặp lại")
         print(f"  → sổ {it.get('id', '(outbox)')} ({tag}) {it['fingerprint']}")
+    for n in out.get("notified", []):
+        print(f"  📨 {n['id']}: {'đã gửi' if n.get('sent') else 'không gửi — ' + str(n.get('why'))}")
 
 
 def cmd_install_timer(a):

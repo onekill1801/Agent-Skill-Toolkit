@@ -61,9 +61,21 @@ def project_scope(project_id):
         _TLS.project_id = prev
 
 
+@contextlib.contextmanager
+def token_scope(token: str):
+    """Calls made by THIS thread inside the block authenticate with `token` (e.g. the steward's own
+    STEWARD_GITLAB_TOKEN) instead of GITLAB_PRIVATE_TOKEN. Empty token = no change."""
+    prev = getattr(_TLS, "token", None)
+    _TLS.token = token or prev
+    try:
+        yield
+    finally:
+        _TLS.token = prev
+
+
 def _request(url: str, method: str = "GET", data: dict | None = None) -> dict | list:
     """Send an HTTP request to GitLab REST API v4."""
-    token = config.get("GITLAB_PRIVATE_TOKEN")
+    token = getattr(_TLS, "token", None) or config.get("GITLAB_PRIVATE_TOKEN")
     headers = {
         "PRIVATE-TOKEN": token,
         "Content-Type": "application/json",
@@ -112,6 +124,18 @@ def create_merge_request(source_branch: str, title: str,
         "description": description,
         "remove_source_branch": True,
     })
+
+
+def open_mrs_from(source_branch: str) -> list:
+    """Open MRs whose source is `source_branch` (to never open a second one for the same branch)."""
+    q = urllib.parse.urlencode({"source_branch": source_branch, "state": "opened"})
+    r = _request(_api(f"/merge_requests?{q}"))
+    return r if isinstance(r, list) else []
+
+
+def project_info() -> dict:
+    """The project itself (merge_method, default_branch, ...)."""
+    return _request(_api(""))
 
 
 def get_merge_request(mr_iid: int) -> dict:

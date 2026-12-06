@@ -322,6 +322,13 @@ class Ledger:
             raise LedgerError("op must be a dict with uuid and a known op")
         op = dict(op)
         self._from_outbox = from_outbox
+        if str(op.get("by") or "").startswith("human:"):
+            # a "human:" label is a claim (S2 takes [Làm] only from a human) — checked in THIS process, never
+            # trusted from the op; an unproven claim is kept but marked, so it can not start agent work
+            if not from_outbox and human_ok("act as a human on the ledger"):
+                op["by"] = human_label()
+            else:
+                op["by"] = "unverified:" + str(op["by"])[:80]
         with self._tx():
             self._check_writer()
             if self.db.execute("select 1 from events where uuid=?", (op["uuid"],)).fetchone():

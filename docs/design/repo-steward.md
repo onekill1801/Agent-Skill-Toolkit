@@ -381,3 +381,29 @@ Lộ trình: **S1-M** chạy song song S1: (a) ghi token vào `usage`, (b) mã l
 - Chạy thử ngược 03/12 → 06/12 (82 giờ): 25 việc, ví dụ 04/12 09:00 sau 0.289.45 log error 447 → 25.901/giờ,
   /org/workload p95 14,2 s; bộ thu mù từ 04/12 15h (Kibana forward mất) — kết quả temp/steward/detect-backtest-20261206.txt.
 - CHƯA: kênh báo tin (S1/S2 mới chỉ hiện trên /steward), dev/sandbox (chưa có số đo), tự hồi (đóng việc khi hết vượt).
+
+## 16. S2 lát dọc dev + kênh báo Telegram — đã code (06/12)
+
+Người dùng chốt 06/12: kênh báo = **Telegram** (bot thông báo của chính người dùng); máy ghi sổ giữ **ubuntu-c**.
+
+- **Báo tin** `dev-automation/tools/steward_notify.py`: S1/S2 **mới hoặc tái phát** từ `prod_detect --apply` gửi ngay
+  (gặp lại việc đang mở không gửi); MR mới, cần bạn, agent lỗi, §6 shadow sau review gửi ngay; tóm tắt 08:05
+  (`agentkit-steward-digest`). Khoá chống gửi lặp 30 ngày ở `work/steward/notified.json`. `STEWARD_NOTIFY=off|file:<p>`.
+- **S2** `workflows/steward/work.py` (quyết định thuần) + `dev-automation/tools/steward.py` (git/GitLab/review):
+  - Nhận việc: chỉ item `planned` mà lần chuyển vào `planned` cuối là của **người** (`human:*`). Sổ giờ tự kiểm nhãn
+    `human:` trong chính tiến trình (không tin `by` của op); nhãn không chứng minh được → `unverified:human:…`.
+  - `steward_fix`: claim (trừ `fix_attempts`, `planned→coding`) → worktree `work/wt/<p>/steward-<id>` nhánh
+    `fix|feat/steward-<id>-<slug>` từ `origin/<default_branch>` → phân tích **chỉ đọc** (JSON `fixable`; không sửa được
+    ⇒ `needs_human` + báo) → code + unit test (agent commit; thay đổi bỏ dở được commit `wip`) → xếp `verify`
+    (nếu repo có `verify.ladder`) + `steward_deliver` phụ thuộc nó.
+  - `steward_deliver`: push (token qua `GIT_CONFIG_*`, không lên dòng lệnh) → MR **Draft** (trừ `mrs_opened`;
+    có MR mở cho nhánh thì dùng lại) → `in_review` → xếp review ② (`review_flow.enqueue`) → §6 **shadow**.
+  - §6 shadow (`work.shadow`): target, commit của mình, review đã đăng đúng head + 0 blocker/major, thang kiểm xanh
+    (không có ladder = **chưa kiểm**, không phải xanh), merge method ff/semi-linear, vùng nhạy cảm, thảo luận mở,
+    Draft. Ghi note vào sổ khi kết luận đổi; reconcile chấm lại mỗi lượt khi review/head đổi.
+  - Reconcile mỗi lượt: [Làm] mới → task; task steward lỗi/kẹt → item `needs_human` + báo.
+  - Công tắc `steward.py off|on` (§8.7). Timer `agentkit-steward` 5 phút/lần `work --once` (oneshot: đang chạy thì lượt
+    sau chờ). Chạy trên máy ghi sổ.
+- **Giới hạn / chưa làm**: etask chưa có `verify.ladder` ⇒ MR etask luôn "chưa kiểm"; chưa có so test với base (S2.5);
+  chưa cặp MR develop + prod; danh tính bot GitLab (Q1) chưa có ⇒ dùng token người dùng; worker vẫn full quyền (§8 hoãn);
+  không tự bỏ Draft, không merge.
