@@ -34,6 +34,7 @@ def cmd_run(a):
         out["outbox"] = D.import_outbox_if_writer()
         out["backup"] = D.daily_backup()
         out["items"] = D.apply(res)
+        out["recovered"] = D.recovered(res)    # stopped firing >= 6 h on a healthy collector -> note "đề xuất đóng"
         import steward_notify               # S1/S2 new or reopened -> Telegram now (STEWARD_NOTIFY=off to mute)
         out["notified"] = steward_notify.notify_detections(res, out["items"])
     if a.json:
@@ -50,6 +51,8 @@ def cmd_run(a):
     for it in out.get("items", []):
         tag = "mới" if it.get("created") else ("MỞ LẠI" if it.get("reopened") else "gặp lại")
         print(f"  → sổ {it.get('id', '(outbox)')} ({tag}) {it['fingerprint']}")
+    for r in out.get("recovered", []):
+        print(f"  ✓ tự hồi {r['id']} — đã ghi đề xuất đóng")
     for n in out.get("notified", []):
         print(f"  📨 {n['id']}: {'đã gửi' if n.get('sent') else 'không gửi — ' + str(n.get('why'))}")
 

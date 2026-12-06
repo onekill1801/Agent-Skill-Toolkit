@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -169,6 +170,40 @@ class DetectTest(unittest.TestCase):
                 it = lg.get(a[0]["id"])
             self.assertEqual((it["project"], it["env"], it["severity"], it["seen_count"]), ("etask", "prod", "S2", 2))
             self.assertEqual(D.import_outbox_if_writer().get("skipped"), None)
+
+
+class RecoverTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rec-")
+        mock.patch.dict(os.environ, {"WORK_DIR": self.tmp, "STEWARD_LEDGER": os.path.join(self.tmp, "l.db"),
+                                     "STEWARD_MACHINE_ID_FILE": os.path.join(self.tmp, "mid")}).start()
+        res = [{"service": "svc", "last_hour": "x", "notes": [], "detections": [
+            D._det("svc", "etask", "p95", "", "S2", "p95 tăng", "e")]}]
+        self.iid = D.apply(res)[0]["id"]
+
+    def tearDown(self):
+        mock.patch.stopall()
+
+    def notes(self):
+        with L.Ledger(read_only=True) as lg:
+            return [e["data"]["text"] for e in lg.events(self.iid) if e["op"] == "note"]
+
+    def test_quiet_item_gets_one_close_proposal(self):
+        quiet = [{"service": "svc", "last_hour": "x", "notes": [], "detections": []}]
+        later = time.time() + 7 * 3600
+        self.assertEqual(D.recovered(quiet, now=time.time() + 3600), [])            # 1 h: too early
+        self.assertEqual([r["id"] for r in D.recovered(quiet, now=later)], [self.iid])
+        self.assertEqual(D.recovered(quiet, now=later + 3600), [])                  # once
+        self.assertTrue(self.notes()[0].startswith(D.RECOVER_TAG))
+
+    def test_blind_collector_or_still_firing_is_not_recovery(self):
+        later = time.time() + 7 * 3600
+        blind = [{"service": "svc", "last_hour": "x", "notes": [], "detections": [
+            D._det("svc", "toolkit", "collector", "ingress", "S2", "mù", "e")]}]
+        self.assertEqual(D.recovered(blind, now=later), [])
+        firing = [{"service": "svc", "last_hour": "x", "notes": [], "detections": [
+            D._det("svc", "etask", "p95", "", "S2", "p95 tăng", "e")]}]
+        self.assertEqual(D.recovered(firing, now=later), [])
 
 
 if __name__ == "__main__":

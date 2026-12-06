@@ -25,6 +25,7 @@ import json
 import os
 import sqlite3
 import statistics
+import time
 
 from agent_skill_toolkit.core import paths
 
@@ -286,6 +287,50 @@ def apply(results: list, path: str = "") -> list:
                           env=d["env"], title=d["title"], fingerprint=d["fingerprint"], source="detect",
                           evidence=d["evidence"])
             out.append({"fingerprint": d["fingerprint"], "severity": d["severity"], **L.submit(op, path)})
+    return out
+
+
+RECOVER_H = 6
+RECOVER_TAG = "[tự hồi]"
+
+
+def recovered(results: list, path: str = "", now: float = None, quiet_h: float = RECOVER_H) -> list:
+    """Open detect items that stopped firing: the service's collector is healthy this run, the item's
+    fingerprint is not among this run's detections, and it was last seen >= quiet_h ago -> ONE note proposing
+    to close it (a human closes; recovery after a blind collector proves nothing, so blind services are
+    skipped). A later sighting moves last_seen, so a new recovery is noted again."""
+    now = float(now or time.time())
+    healthy, firing = set(), set()
+    for r in results:
+        rules = {d["rule"] for d in r.get("detections", [])}
+        firing |= {d["fingerprint"] for d in r.get("detections", [])}
+        if r.get("last_hour") and not rules & {"collector", "stale"}:
+            healthy.add(r["service"])
+    out = []
+    try:
+        lg = L.Ledger(path, read_only=True)
+    except FileNotFoundError:
+        return out
+    try:
+        todo = []
+        for it in lg.list(status=L.OPEN, limit=1000):
+            fp = it.get("fingerprint") or ""
+            if it.get("source") != "detect" or not fp.startswith("detect:") or fp in firing:
+                continue
+            if fp.split(":")[1] not in healthy or now - float(it["last_seen"]) < quiet_h * 3600:
+                continue
+            noted = any(e["op"] == "note" and str((e.get("data") or {}).get("text", "")).startswith(RECOVER_TAG)
+                        and float(e["at"]) >= float(it["last_seen"]) for e in lg.events(it["id"], limit=50))
+            if not noted:
+                todo.append(it)
+    finally:
+        lg.close()
+    for it in todo:
+        quiet = (now - float(it["last_seen"])) / 3600
+        when = dt.datetime.fromtimestamp(float(it["last_seen"]), VN).strftime("%d/%m %H:%M")
+        text = (f"{RECOVER_TAG} Không còn vượt ngưỡng từ {when} ({quiet:.0f} giờ, bộ thu khoẻ). Đề xuất đóng: "
+                f"`fixed` nếu đã có bản sửa/deploy, `not_a_bug` nếu là dao động tải; gặp lại sẽ tự mở lại.")
+        out.append({"id": it["id"], **L.submit(L.new_op("note", "agent:prod_detect", item_id=it["id"], text=text), path)})
     return out
 
 

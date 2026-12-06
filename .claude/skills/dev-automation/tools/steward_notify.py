@@ -129,13 +129,21 @@ def digest_text(project: str = "") -> str:
     try:
         items = lg.list(project=project, status=L.OPEN, limit=500)
         decs = lg.decisions("open")
+        closable = []
+        for i in items:
+            if i.get("source") != "detect":
+                continue
+            ev = [e for e in lg.events(i["id"], limit=30) if e["op"] in ("note", "add")]
+            if ev and ev[-1]["op"] == "note" and str((ev[-1].get("data") or {}).get("text", "")).startswith("[tự hồi]"):
+                closable.append(i)
     finally:
         lg.close()
     hot = [i for i in items if i["severity"] in ("S1", "S2")]
     need = [i for i in items if i["status"] in ("needs_human", "blocked")]
     review = [i for i in items if i["status"] == "in_review"]
     lines = [f"☀️ <b>Steward — tóm tắt {time.strftime('%d/%m')}</b>",
-             f"Mở {len(items)} · S1/S2 {len(hot)} · cần bạn {len(need)} · MR chờ {len(review)} · quyết định {len(decs)}"]
+             f"Mở {len(items)} · S1/S2 {len(hot)} · cần bạn {len(need)} · MR chờ {len(review)} · có thể đóng "
+             f"{len(closable)} · quyết định {len(decs)}"]
 
     def block(title, rows):
         if rows:
@@ -148,6 +156,7 @@ def digest_text(project: str = "") -> str:
     block("S1/S2", hot)
     block("Cần bạn", need)
     block("MR chờ", review)
+    block("Có thể đóng (hết vượt ≥ 6 giờ)", closable)
     for d in decs[:5]:
         lines.append(f"❓ {html.escape(str(d.get('question') or '')[:140])}")
     return "\n".join(lines)
