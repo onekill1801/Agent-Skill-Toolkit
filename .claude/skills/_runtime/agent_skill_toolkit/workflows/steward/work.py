@@ -242,7 +242,7 @@ def work_text(item: dict, what: str, detail: str = "", url: str = "") -> str:
 
 # ---------- progress view (dashboard /steward, `steward.py status`) — read only ----------
 STEP_VI = {"claim": "nhận việc", "worktree": "worktree", "analyze": "phân tích", "code": "code + test",
-           "handoff": "xếp kiểm", "push": "push", "mr": "mở MR", "review": "xếp review", "shadow": "luật §6"}
+           "handoff": "xếp kiểm", "push": "push", "mr": "mở MR", "pair": "MR cặp", "review": "xếp review", "shadow": "luật §6"}
 
 
 def runs(st, item_id: str = "", limit: int = 300) -> dict:

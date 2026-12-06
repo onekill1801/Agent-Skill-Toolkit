@@ -354,6 +354,95 @@ def step_review(ctx) -> dict:
     return {"job_id": r.get("job_id"), "review_task": r.get("task_id"), "same_head": bool(r.get("same_head"))}
 
 
+def policy(project: str) -> dict:
+    """work/policy/<project>.steward.json — per-project steward switches (e.g. {"pair_branch": "prod"})."""
+    p = os.path.join(paths.work_dir(), "policy", f"{project}.steward.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _patch_id(repo: str, rng: str) -> str:
+    diff = git(repo, "diff", rng, check=False)
+    if not diff.strip():
+        return ""
+    p = subprocess.run(["git", "-C", repo, "patch-id", "--stable"], input=diff, capture_output=True, text=True,
+                       timeout=120)
+    return (p.stdout.split() or [""])[0]
+
+
+def step_pair(ctx) -> dict:
+    """§5 ①: the same fix for the release branch (etask: develop + prod). Cut from origin/<pair>, cherry-pick
+    the steward's commits, and open a Draft MR ONLY when the patch-id equals the develop change (no conflict
+    resolution by a machine). Conflict / different patch -> a note for the human, the develop MR stands."""
+    _check_on(ctx)
+    d = ctx.data
+    pair = str(policy(d["project"]).get("pair_branch") or "")
+    if not pair:
+        return {"skipped": "no pair_branch in policy"}
+    item = _ditem(ctx)
+    head = ctx.outputs["push"]["sha"]
+    pbranch = d["branch"] + f"-{pair}"
+    pwt = d["wt"] + f"-{pair}"
+    env, src = _auth(d["wt"])
+    git(d["wt"], "fetch", "-q", "--no-recurse-submodules", src, f"+refs/heads/{pair}:refs/remotes/origin/{pair}",
+        env=env, timeout=600)
+    commits = git(d["wt"], "rev-list", "--reverse", f"{d['base_sha']}..{head}").split()
+    if not os.path.isdir(pwt):
+        if git(d["wt"], "rev-parse", "--verify", "--quiet", f"refs/heads/{pbranch}", check=False):
+            git(d["wt"], "worktree", "add", pwt, pbranch)
+        else:
+            git(d["wt"], "worktree", "add", "-b", pbranch, pwt, f"origin/{pair}")
+    have = set(git(pwt, "log", "--format=%(trailers:key=cherry picked from commit,valueonly)",
+                   f"origin/{pair}..HEAD", check=False).split())
+    for c in commits:
+        if c in have:
+            continue
+        r = subprocess.run(["git", "-C", pwt, "cherry-pick", "-x", c], capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            subprocess.run(["git", "-C", pwt, "cherry-pick", "--abort"], capture_output=True, timeout=60)
+            why = f"cặp {pair}: cherry-pick {c[:10]} xung đột — cần người làm MR {pair}"
+            note(item["id"], why)
+            N.send(W.work_text(item, "needs_human", why), key=f"work:{item['id']}:pair:{c[:10]}")
+            return {"skipped": "conflict", "commit": c}
+    want = _patch_id(d["wt"], f"{d['base_sha']}..{head}")
+    got = _patch_id(pwt, f"origin/{pair}..HEAD")
+    if not want or want != got:
+        why = f"cặp {pair}: patch-id khác bản develop ({got[:10]} ≠ {want[:10]}) — không tự mở MR, cần người"
+        note(item["id"], why)
+        return {"skipped": "patch differs", "want": want, "got": got}
+    git(pwt, "push", "-q", src, f"HEAD:refs/heads/{pbranch}", env=env, timeout=600)
+    api = gl()
+    with api.project_scope(d["gitlab_project_id"]), api.token_scope(gitlab_token()):
+        cur = api.open_mrs_from(pbranch)
+        if cur:
+            mr = cur[0]
+        else:
+            with L.Ledger() as lg:
+                try:
+                    lg.consume(item["id"], "mrs_opened", W.BY)
+                except L.BudgetExhausted as e:
+                    raise E.NeedsHuman(f"hết ngân sách mở MR (cặp {pair}): {e}")
+            dev = ctx.outputs["mr"]
+            mr = api.create_merge_request(pbranch, f"Draft: {'Feat' if item['kind'] == 'feature' else 'Fix'}: "
+                                          f"{item['title']} ({pair})"[:250], pair,
+                                          f"Cặp {pair} của !{dev['iid']} ({dev.get('url') or ''}) — cùng patch-id "
+                                          f"`{want[:12]}`, cherry-pick -x, không sửa tay.\n\nViệc steward `{item['id']}`.")
+            if mr.get("error"):
+                raise RuntimeError(f"tạo MR {pair} lỗi {mr.get('status')}: {str(mr.get('message'))[:300]}")
+    with L.Ledger(read_only=True) as lg:
+        mrs = (lg.get(item["id"])["data"].get("mrs") or [])
+    ref = {"iid": mr["iid"], "url": mr.get("web_url"), "branch": pbranch, "sha": git(pwt, "rev-parse", "HEAD"),
+           "project_id": d["gitlab_project_id"], "target": pair, "pair_of": ctx.outputs["mr"]["iid"]}
+    submit("set", item_id=item["id"], fields={"mrs": [m for m in mrs if m.get("iid") != mr["iid"]] + [ref]})
+    N.send(W.work_text(item, "mr", f"cặp {pair}: !{mr['iid']} (patch-id khớp)", mr.get("web_url") or ""),
+           key=f"work:{item['id']}:mr:{mr['iid']}")
+    return {"iid": mr["iid"], "url": mr.get("web_url"), "patch_id": want}
+
+
 def shadow_facts(st, d: dict, mr_iid: int, job_id: str) -> dict:
     api = gl()
     with api.project_scope(d["gitlab_project_id"]), api.token_scope(gitlab_token()):
@@ -407,7 +496,8 @@ def step_shadow(ctx) -> dict:
     return record_shadow(ctx.store, item, ctx.data, ctx.outputs["mr"]["iid"], ctx.outputs["review"].get("job_id"))
 
 
-DELIVER_STEPS = [("push", step_push), ("mr", step_mr), ("review", step_review), ("shadow", step_shadow)]
+DELIVER_STEPS = [("push", step_push), ("mr", step_mr), ("pair", step_pair), ("review", step_review),
+                 ("shadow", step_shadow)]
 REGISTRY = {W.KIND_FIX: FIX_STEPS, W.KIND_DELIVER: DELIVER_STEPS}
 
 

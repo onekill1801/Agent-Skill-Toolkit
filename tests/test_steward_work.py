@@ -174,7 +174,8 @@ class FakeGitLab:
         return [m for m in self.mrs if m["source_branch"] == branch]
 
     def create_merge_request(self, src, title, target, desc):
-        m = {"iid": 7, "web_url": "https://gl/x/-/merge_requests/7", "source_branch": src, "target_branch": target,
+        n = 7 + len(self.created)
+        m = {"iid": n, "web_url": f"https://gl/x/-/merge_requests/{n}", "source_branch": src, "target_branch": target,
              "title": title, "description": desc, "draft": title.startswith("Draft:"), "sha": None}
         self.mrs.append(m)
         self.created.append(m)
@@ -279,6 +280,48 @@ class FlowTest(Base):
         self.assertEqual((b["fix_attempts"]["used"], b["mrs_opened"]["used"]), (1, 1))
         self.drain()                                                          # idempotent: nothing new
         self.assertEqual(len(self.gl.created), 1)
+
+    def pair_policy(self, prod_body=None):
+        os.makedirs(os.path.join(self.work, "policy"), exist_ok=True)
+        with open(os.path.join(self.work, "policy", "repo.steward.json"), "w") as f:
+            json.dump({"pair_branch": "prod"}, f)
+        sh(self.clone, "git", "checkout", "-q", "-b", "prod")
+        if prod_body is not None:                             # prod diverged on the very line the fix touches
+            with open(os.path.join(self.clone, "A.java"), "w") as f:
+                f.write(prod_body)
+            sh(self.clone, "git", "commit", "-qam", "prod only")
+        sh(self.clone, "git", "push", "-q", "origin", "prod")
+        sh(self.clone, "git", "checkout", "-q", "develop")
+
+    def test_pair_mr_for_release_branch_same_patch(self):
+        self.pair_policy()
+        self.plan()
+        self.drain()
+        it, ev = self.item()
+        mrs = {m["target"] if m.get("target") else "develop": m for m in it["data"]["mrs"]}
+        self.assertEqual(set(mrs), {"develop", "prod"})
+        pr = [m for m in self.gl.created if m["target_branch"] == "prod"][0]
+        self.assertTrue(pr["title"].startswith("Draft: Fix: NPE ở A") and pr["title"].endswith("(prod)"))
+        self.assertIn("patch-id", pr["description"])
+        self.assertNotIn("Claude", pr["description"])
+        log = sh(self.origin, "git", "log", "--format=%B", mrs["prod"]["branch"])
+        self.assertIn("cherry picked from commit", log)
+        self.assertIn("prod", sh(self.origin, "git", "branch", "--contains", mrs["prod"]["sha"]))
+        with L.Ledger(read_only=True) as lg:
+            self.assertEqual(lg.budget(it["root_id"])["mrs_opened"]["used"], 2)
+        self.assertEqual(it["status"], "in_review")
+        self.drain()
+        self.assertEqual(len(self.gl.created), 2)                               # idempotent
+
+    def test_pair_conflict_leaves_a_note_and_no_mr(self):
+        self.pair_policy(prod_body="class A { int prodOnly; }\n")
+        self.plan()
+        self.drain()
+        it, ev = self.item()
+        self.assertEqual([m["target_branch"] for m in self.gl.created], ["develop"])
+        notes = " ".join(str(e["data"].get("text")) for e in ev if e["op"] == "note")
+        self.assertIn("cặp prod: cherry-pick", notes)
+        self.assertEqual(it["status"], "in_review")                             # the develop MR still stands
 
     def test_dashboard_progress_cost_and_switch(self):
         self.plan()
