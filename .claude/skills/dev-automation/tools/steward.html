@@ -48,6 +48,12 @@ section.card > h2 { margin: 0; font-size: 14px; padding: 10px 14px; border-botto
 .it .t { margin: 4px 0; }
 .it .id { color: var(--muted); font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
 .badge { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11px; background: var(--chip); }
+.badge.mr { background: var(--accent, #2563eb); color: #fff; text-decoration: none; margin-left: 4px; }
+.badge.bad, button.bad { background: var(--bad); color: #fff; }
+.run { font-size: 11px; margin-top: 4px; color: var(--muted, #888); }
+.run.live { color: var(--accent, #2563eb); }
+.run.bad { color: var(--bad); }
+pre.err { padding: 4px 0; margin: 0; }
 .S1 { background: var(--bad); color: #fff; } .S2 { background: var(--warn); color: #fff; }
 .S3 { background: var(--chip); } .S4 { background: var(--chip); color: var(--muted); }
 .env-prod { outline: 1px solid var(--bad); } .feat { background: var(--info); color: #fff; }
@@ -83,6 +89,7 @@ textarea { width: 100%; min-height: 60px; }
   <label class="meta">Hiện <select id="status"><option value="open">đang mở</option><option value="all">tất cả</option></select></label>
   <span class="spacer"></span>
   <span class="meta" id="writer"></span>
+  <button id="sw" title="công tắc steward (§8.7): TẮT = không nhận việc [Làm] mới, bước đang chạy dừng ở bước kế"></button>
   <span class="meta" id="mode"></span>
   <button id="refresh">↻</button>
 </header>
@@ -129,6 +136,19 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const when = (t) => t ? new Date(t * 1000).toLocaleString("vi-VN", { hour12: false }) : "";
 const dis = () => editKey ? "" : " disabled title=\"mở link có #key do dashboard.py serve in ra\"";
+const safeUrl = (u) => /^https?:\/\//i.test(String(u || "")) ? String(u) : "";
+const usd = (v) => (v === null || v === undefined) ? "—" : "$" + Number(v).toFixed(2);
+const RUN_VI = { queued: "chờ", running: "đang chạy", done: "xong", blocked: "kẹt", failed: "lỗi", paused_quota: "hết quota", cancelled: "huỷ" };
+function mrLinks(data) {
+  return (data.mrs || []).map((m) => { const u = safeUrl(m.url);
+    return u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer" class="badge mr">!${esc(m.iid)}</a>` : `<span class="badge mr">!${esc(m.iid)}</span>`; }).join("");
+}
+function runLine(run) {
+  if (!run || !run.tasks || !run.tasks.length) return "";
+  const t = run.tasks[0];
+  const cls = t.status === "failed" || t.status === "blocked" ? "bad" : (run.active ? "live" : "");
+  return `<div class="run ${cls}">⚙ ${esc(t.step_vi || t.kind)} · ${esc(RUN_VI[t.status] || t.status)}${run.cost_usd ? " · " + usd(run.cost_usd) : ""}</div>`;
+}
 function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = "none"), 4000); }
 
 async function load() {
@@ -145,6 +165,10 @@ function render() {
   const d = state;
   $("mode").textContent = editKey ? "sửa được" : "chỉ xem";
   if (!d.exists) { $("board").innerHTML = `<div class="empty">Chưa có sổ (${esc(d.ledger)}). Thêm việc đầu tiên ở dưới, hoặc <code>python agentkit.py issues add</code>.</div>`; }
+  const off = !!(d.runs || {}).off;
+  $("sw").textContent = off ? "Steward: TẮT" : "Steward: bật";
+  $("sw").className = off ? "bad" : "";
+  $("sw").disabled = !editKey;
   const w = d.writer || {};
   $("writer").innerHTML = d.exists ? (w.is_writer ? `máy ghi: <b>máy này</b> (epoch ${w.epoch})` : `<span style="color:var(--warn)">máy này KHÔNG ghi (ghi: ${esc(w.machine_id)}) — thay đổi vào outbox</span>`) : "";
   const sel = $("project"), cur = sel.value;
@@ -191,10 +215,12 @@ function render() {
 
 function card(i) {
   const canWork = ["new", "triaged", "reopened"].includes(i.status);
+  // a click on an MR link must open GitLab, not the drawer
   return `<div class="it ${i.env === "prod" ? "env-prod" : ""}" data-open="${esc(i.id)}">
     <div class="row"><span class="badge ${i.severity}">${i.severity}</span>${i.kind === "feature" ? `<span class="badge feat">tính năng</span>` : ""}
       ${i.env ? `<span class="badge">${esc(i.env)}</span>` : ""}${i.seen_count > 1 ? `<span class="badge" title="số lần gặp">×${i.seen_count}</span>` : ""}</div>
-    <div class="t">${esc(i.title)}</div><div class="id">${esc(i.id)} · ${esc(ST_VI[i.status] || i.status)}</div>
+    <div class="t">${esc(i.title)}</div><div class="id">${esc(i.id)} · ${esc(ST_VI[i.status] || i.status)} ${mrLinks(i.data || {})}</div>
+    ${runLine(((state.runs || {}).items || {})[i.id])}
     ${canWork ? `<div class="row" style="margin-top:6px"><button class="primary" data-work="${esc(i.id)}" data-upd="${i.updated}"${dis()}>Làm</button></div>` : ""}</div>`;
 }
 
@@ -203,7 +229,7 @@ async function openItem(id, quiet) {
   const r = await fetch("/api/steward/item?id=" + encodeURIComponent(id), { cache: "no-store" });
   const j = await r.json();
   if (!j.ok) { if (!quiet) toast(j.error); return; }
-  const { item: it, events, links, decisions, budget } = j.data;
+  const { item: it, events, links, decisions, budget, run, steward_off } = j.data;
   $("d-title").textContent = `${it.id} — ${it.title}`;
   const allowed = (state.transitions || {})[it.status] || [];
   const others = (state.statuses || []).filter((s) => s !== it.status && !allowed.includes(s));
@@ -219,6 +245,7 @@ async function openItem(id, quiet) {
       ${it.fingerprint ? `<div>Fingerprint</div><div class="id">${esc(it.fingerprint)}</div>` : ""}
       ${Object.keys(data).map((k) => `<div>${esc(k)}</div><div><pre>${esc(typeof data[k] === "string" ? data[k] : JSON.stringify(data[k], null, 1))}</pre></div>`).join("")}
     </div>
+    ${stewardBox(it, run || {}, steward_off)}
     <div class="box"><h4>Đổi trạng thái</h4>
       <div class="row">${allowed.map((s) => `<button data-to="${s}"${dis()}>→ ${esc(ST_VI[s] || s)}</button>`).join("")}</div>
       <div class="row"><select id="force-to"><option value="">ép sang…</option>${others.map((s) => `<option value="${s}">${esc(ST_VI[s] || s)}</option>`).join("")}</select>
@@ -245,6 +272,24 @@ async function openItem(id, quiet) {
   $("drawer").dataset.upd = it.updated;
 }
 
+function stewardBox(it, run, off) {
+  const data = it.data || {};
+  const tasks = run.tasks || [];
+  if (!tasks.length && !data.branch && !(data.mrs || []).length)
+    return `<div class="box"><h4>Steward (S2)</h4><div class="meta">Chưa chạy. Bấm [Làm] (hoặc chuyển sang “kế hoạch”) — steward nhận trong ≤ 5 phút${off ? " khi được BẬT lại" : ""}.</div></div>`;
+  return `<div class="box"><h4>Steward (S2)${off ? ` <span class="badge bad">đang TẮT</span>` : ""}</h4>
+    <div class="kv">
+      <div>Nhánh</div><div class="id">${esc(data.branch || "—")}</div>
+      <div>MR</div><div>${mrLinks(data) || "—"}${(data.mrs || []).map((m) => ` <span class="meta">@${esc(String(m.sha || "").slice(0, 10))}</span>`).join("")}</div>
+      <div>Agent</div><div>${run.turns || 0} lượt · ${Math.round((run.agent_s || 0) / 60)} phút · ${usd(run.cost_usd)}${run.unmeasured ? ` <span class="meta">(+${run.unmeasured} lượt chưa đo)</span>` : ""} · ${(run.tokens_out || 0).toLocaleString("vi-VN")} token ra</div>
+    </div>
+    ${tasks.length ? `<table><tr><th>task</th><th>bước</th><th>trạng thái</th><th>cập nhật</th></tr>${tasks.map((t) => `<tr>
+      <td class="id" title="${esc(t.id)}">${esc(t.kind.replace("steward_", ""))}</td><td>${esc(t.step_vi || "—")}</td>
+      <td>${esc(RUN_VI[t.status] || t.status)}</td><td class="meta">${when(t.updated)}</td></tr>
+      ${t.error ? `<tr><td colspan="4"><pre class="err">${esc(t.error)}</pre></td></tr>` : ""}`).join("")}</table>` : ""}
+  </div>`;
+}
+
 function evText(e) {
   const d = e.data || {};
   if (e.op === "status") return `${d.frm} → ${d.to}${d.code ? " [" + (CODE_VI[d.code] || d.code) + "]" : ""}${d.reason ? " — " + d.reason : ""}${d.forced ? " (ép)" : ""}`;
@@ -267,6 +312,10 @@ async function act(body) {
 
 document.addEventListener("click", async (e) => {
   const t = e.target;
+  if (t.closest("a.mr")) { e.stopPropagation(); return; }           // MR link: let the browser open it
+  if (t.id === "sw") { const on = !!(state.runs || {}).off;
+    if (!on && !confirm("TẮT steward? Không nhận việc [Làm] mới; task đang chạy dừng ở bước kế tiếp.")) return;
+    return act({ action: "switch", on }); }
   const w = t.closest("[data-work]");
   if (w) { e.stopPropagation(); return act({ action: "work", id: w.dataset.work, updated: Number(w.dataset.upd) }); }
   const ans = t.closest("[data-answer]");

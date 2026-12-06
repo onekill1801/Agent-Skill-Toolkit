@@ -503,7 +503,24 @@ def do_token(body: dict) -> dict:
 
 
 # ---------- steward ledger (docs/design/repo-steward.md §4, management screen) ----------
-STEWARD_ACTIONS = ("work", "status", "severity", "note", "link", "answer", "grant", "add", "set")
+STEWARD_ACTIONS = ("work", "status", "severity", "note", "link", "answer", "grant", "add", "set", "switch")
+
+
+def read_steward_runs(item_id: str = "") -> dict:
+    """S2 progress from the store (read-only handle): task steps, verify, agent cost, on/off. Never raises."""
+    from agent_skill_toolkit.workflows.steward import work as W
+    try:
+        st = store_mod.Store.reader()
+    except FileNotFoundError:
+        return {"off": False, "items": {}, "store": False}
+    except Exception as e:  # noqa: BLE001
+        return {"off": False, "items": {}, "error": f"{type(e).__name__}: {e}"}
+    try:
+        return W.runs(st, item_id)
+    except Exception as e:  # noqa: BLE001
+        return {"off": False, "items": {}, "error": f"{type(e).__name__}: {e}"}
+    finally:
+        st.close()
 
 
 def read_toolkit_metrics() -> dict:
@@ -544,7 +561,7 @@ def read_steward(project: str = "", status: str = "open", kind: str = "") -> dic
                 "transitions": {k: list(v) for k, v in L.TRANSITIONS.items()}, "severities": list(L.SEVERITIES),
                 "rels": list(L.LINK_RELS), "budget_counters": list(L.BUDGET_LIMITS),
                 "close_codes": list(L.CLOSE_CODES), "terminal": list(L.TERMINAL),
-                "toolkit_metrics": read_toolkit_metrics(),
+                "toolkit_metrics": read_toolkit_metrics(), "runs": read_steward_runs(),
                 "writer": {**w, "is_writer": (not w["machine_id"]) or w["machine_id"] == w["me"]}}
     finally:
         lg.close()
@@ -553,7 +570,11 @@ def read_steward(project: str = "", status: str = "open", kind: str = "") -> dic
 def read_steward_item(item_id: str) -> dict:
     from agent_skill_toolkit.workflows.steward import ledger as L
     with L.Ledger(read_only=True) as lg:
-        return lg.show(item_id)
+        out = lg.show(item_id)
+    r = read_steward_runs(item_id)
+    out["run"] = (r.get("items") or {}).get(item_id) or {}
+    out["steward_off"] = r.get("off", False)
+    return out
 
 
 def do_steward(body: dict) -> dict:
@@ -569,6 +590,17 @@ def do_steward(body: dict) -> dict:
     iid = str(body.get("id") or "")
     reason = str(body.get("reason") or "").strip()[:1000]
     with human.web_decision(by):
+        if action == "switch":                        # §8.7 kill switch: off = no new work, running steps stop
+            from agent_skill_toolkit.workflows.steward import work as W
+            on = bool(body.get("on"))
+            with store_mod.Store() as st:
+                if on:
+                    with st._tx():
+                        st.db.execute("delete from settings where key=?", (W.OFF_KEY,))
+                        st._event(None, "setting", key=W.OFF_KEY, value="(removed)", by=by)
+                else:
+                    st.set_setting(W.OFF_KEY, time.strftime("%Y-%m-%dT%H:%M:%S"), by=by)
+            return {"steward": "on" if on else "off"}
         if action == "grant":
             try:
                 with L.Ledger() as lg:

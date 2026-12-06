@@ -236,3 +236,49 @@ def work_text(item: dict, what: str, detail: str = "", url: str = "") -> str:
     if url:
         lines.append(_h(url, 300))
     return "\n".join(lines)
+
+
+# ---------- progress view (dashboard /steward, `steward.py status`) — read only ----------
+STEP_VI = {"claim": "nhận việc", "worktree": "worktree", "analyze": "phân tích", "code": "code + test",
+           "handoff": "xếp kiểm", "push": "push", "mr": "mở MR", "review": "xếp review", "shadow": "luật §6"}
+
+
+def runs(st, item_id: str = "", limit: int = 300) -> dict:
+    """{"off": bool, "items": {item_id: {"tasks": [...], "cost_usd", "tokens_out", "agent_s", "turns", "active"}}}
+    from the store: the steward tasks of each item, the verify task its delivery waits on, and what the agent
+    turns cost. `st` may be a read-only handle (Store.reader)."""
+    off = st.get_setting(OFF_KEY) is not None
+    tasks = [t for k in (KIND_FIX, KIND_DELIVER) for t in st.list(kind=k, limit=limit)
+             if not item_id or (t.get("data") or {}).get("item_id") == item_id]
+    out = {}
+    for t in tasks:
+        d = t.get("data") or {}
+        iid = d.get("item_id")
+        if not iid:
+            continue
+        e = out.setdefault(iid, {"tasks": [], "cost_usd": 0.0, "tokens_out": 0, "agent_s": 0.0, "turns": 0,
+                                 "unmeasured": 0, "active": False})
+        ids = [t["id"]] + ([d["verify_task"]] if d.get("verify_task") else [])
+        for tid in ids:
+            tt = t if tid == t["id"] else (st.get(tid) or {})
+            if not tt:
+                continue
+            e["tasks"].append({"id": tt["id"], "kind": tt["kind"], "status": tt["status"], "step": tt.get("step") or "",
+                               "step_vi": STEP_VI.get(tt.get("step") or "", tt.get("step") or ""),
+                               "updated": tt.get("updated"), "error": str(tt.get("last_error") or "")[:400]
+                               if tt["status"] in ("blocked", "failed", "paused_quota") else ""})
+            e["active"] = e["active"] or tt["status"] in ("queued", "running", "paused_quota")
+            for u in st.db.execute("select * from usage where task_id=? and backend != 'step'", (tid,)):
+                u = dict(u)
+                e["turns"] += 1
+                e["tokens_out"] += int(u.get("tokens_out") or 0)
+                e["agent_s"] += float(u.get("seconds") or 0)
+                if u.get("cost_usd") is None:
+                    e["unmeasured"] += 1
+                else:
+                    e["cost_usd"] += float(u["cost_usd"])
+    for e in out.values():
+        e["tasks"].sort(key=lambda x: -(x.get("updated") or 0))
+        e["cost_usd"] = round(e["cost_usd"], 4)
+        e["agent_s"] = round(e["agent_s"], 1)
+    return {"off": off, "items": out}

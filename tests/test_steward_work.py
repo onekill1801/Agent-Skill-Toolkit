@@ -252,6 +252,29 @@ class FlowTest(Base):
         self.drain()                                                          # idempotent: nothing new
         self.assertEqual(len(self.gl.created), 1)
 
+    def test_dashboard_progress_cost_and_switch(self):
+        self.plan()
+        with S.Store() as st:                                   # an agent turn with measured cost on the fix task
+            self.ST.reconcile(st)
+            tid = st.list(kind=W.KIND_FIX)[0]["id"]
+            from agent_skill_toolkit.workflows.execution import usage as U
+            r = U.reserve(st, tid, "analyze", "claude", "sonnet", 60)
+            U.settle(st, r["row"], 30, {"tokens_in": 1, "tokens_out": 500, "tokens_cache": 9, "cost_usd": 0.12})
+        self.drain()
+        import dashboard as DB
+        out = DB.read_steward_item(self.iid)
+        run = out["run"]
+        self.assertEqual(run["cost_usd"], 0.12)
+        self.assertEqual(run["tokens_out"], 500)
+        self.assertEqual({t["kind"] for t in run["tasks"]}, {W.KIND_FIX, W.KIND_DELIVER})
+        self.assertTrue(all(t["status"] == "done" for t in run["tasks"]))
+        self.assertIn(self.iid, DB.read_steward()["runs"]["items"])
+        self.assertFalse(out["steward_off"])
+        self.assertEqual(DB.do_steward({"action": "switch", "on": False}), {"steward": "off"})
+        self.assertTrue(DB.read_steward_runs()["off"])
+        DB.do_steward({"action": "switch", "on": True})
+        self.assertFalse(DB.read_steward_runs()["off"])
+
     def test_unverified_human_label_is_not_work(self):
         self.plan(by_human=False)
         self.drain()
