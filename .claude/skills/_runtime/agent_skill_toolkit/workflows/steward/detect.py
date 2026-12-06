@@ -290,6 +290,37 @@ def apply(results: list, path: str = "") -> list:
     return out
 
 
+ROOT_WINDOW_H = 2
+
+
+def propose_roots(applied: list, path: str = "", window_h: float = ROOT_WINDOW_H) -> list:
+    """A NEW detect item that appeared within ±window_h of another open item of the same project + service
+    (a deploy, a DB stall usually shows as p95 + slow APIs + a log spike at once) -> an UNCONFIRMED same_root
+    link to the oldest of them. Only a human confirms (then they share one budget, §4.0)."""
+    new = [a for a in applied if a.get("created") and a.get("id")]
+    if not new:
+        return []
+    out = []
+    with L.Ledger(path, read_only=True) as lg:
+        pairs = []
+        for a in new:
+            it = lg.get(a["id"])
+            svc = (it.get("fingerprint") or "").split(":")[1:2]
+            if not svc:
+                continue
+            near = [o for o in lg.list(project=it["project"], status=L.OPEN, limit=1000)
+                    if o["id"] != it["id"] and o.get("source") == "detect"
+                    and (o.get("fingerprint") or "").split(":")[1:2] == svc
+                    and abs(float(o["created"]) - float(it["created"])) <= window_h * 3600]
+            if near:
+                root = min(near, key=lambda o: o["created"])
+                if not any(l["rel"] == "same_root" for l in lg.links(it["id"])):
+                    pairs.append((root["id"], it["id"]))
+    for a, b in pairs:
+        out.append(L.submit(L.new_op("link", "agent:prod_detect", a=a, b=b, rel="same_root"), path))
+    return out
+
+
 RECOVER_H = 6
 RECOVER_TAG = "[tự hồi]"
 

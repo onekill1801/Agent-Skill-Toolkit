@@ -34,6 +34,7 @@ def cmd_run(a):
         out["outbox"] = D.import_outbox_if_writer()
         out["backup"] = D.daily_backup()
         out["items"] = D.apply(res)
+        out["roots"] = D.propose_roots(out["items"])   # new items near another one of the same service -> same_root?
         out["recovered"] = D.recovered(res)    # stopped firing >= 6 h on a healthy collector -> note "đề xuất đóng"
         import steward_notify               # S1/S2 new or reopened -> Telegram now (STEWARD_NOTIFY=off to mute)
         out["notified"] = steward_notify.notify_detections(res, out["items"])

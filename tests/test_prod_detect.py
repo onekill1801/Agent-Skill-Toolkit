@@ -196,6 +196,19 @@ class RecoverTest(unittest.TestCase):
         self.assertEqual(D.recovered(quiet, now=later + 3600), [])                  # once
         self.assertTrue(self.notes()[0].startswith(D.RECOVER_TAG))
 
+    def test_same_service_burst_proposes_unconfirmed_same_root(self):
+        res = [{"service": "svc", "last_hour": "x", "notes": [], "detections": [
+            D._det("svc", "etask", "path", "/api/x", "S3", "API chậm", "e"),
+            D._det("svc", "etask", "log_spike", "error", "S3", "log", "e")]}]
+        applied = D.apply(res)
+        links = D.propose_roots(applied)
+        self.assertEqual(len(links), 2)
+        self.assertTrue(all(lk["a"] == self.iid and not lk["confirmed"] for lk in links))
+        other = [{"service": "zzz", "last_hour": "x", "notes": [], "detections": [
+            D._det("zzz", "etask", "p95", "", "S2", "p95", "e")]}]
+        self.assertEqual(D.propose_roots(D.apply(other)), [])                     # another service
+        self.assertEqual(D.propose_roots(D.apply(res)), [])                       # seen again: not new
+
     def test_blind_collector_or_still_firing_is_not_recovery(self):
         later = time.time() + 7 * 3600
         blind = [{"service": "svc", "last_hour": "x", "notes": [], "detections": [
