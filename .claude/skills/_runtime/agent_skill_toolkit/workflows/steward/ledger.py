@@ -635,6 +635,45 @@ def _fsync_dir(d: str):
         os.close(fd)
 
 
+def backup(path: str = "", keep: int = 14, force: bool = False) -> dict:
+    """Consistent copy of the ledger (sqlite online backup — safe while others write):
+    work/steward/backups/ledger-YYYYMMDD.db, one per day (`force` = make it again), the newest `keep` kept;
+    plus work/steward/ledger.sync.db = the latest one, which secret_sync carries to the other machines
+    (restore = copy it over ledger.db by hand on the machine that takes over — §13 manual recovery)."""
+    src = path or ledger_path()
+    if not os.path.isfile(src):
+        return {"skipped": "no ledger"}
+    d = os.path.join(os.path.dirname(src), "backups")
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, time.strftime("ledger-%Y%m%d.db"))
+    made = False
+    if force or not os.path.isfile(dst):
+        a = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
+        tmp = dst + ".tmp"
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        b = sqlite3.connect(tmp)
+        try:
+            a.backup(b)
+            ok = b.execute("pragma integrity_check").fetchone()[0]
+        finally:
+            b.close()
+            a.close()
+        if ok != "ok":
+            os.remove(tmp)
+            raise LedgerError(f"backup failed the integrity check: {ok}")
+        os.replace(tmp, dst)
+        made = True
+        sync = os.path.join(os.path.dirname(src), "ledger.sync.db")
+        with open(dst, "rb") as f, open(sync + ".tmp", "wb") as g:
+            g.write(f.read())
+        os.replace(sync + ".tmp", sync)
+    olds = sorted(f for f in os.listdir(d) if f.startswith("ledger-") and f.endswith(".db"))
+    for f in olds[:-keep] if keep > 0 else []:
+        os.remove(os.path.join(d, f))
+    return {"backup": dst, "made": made, "kept": min(len(olds), keep)}
+
+
 def submit(op: dict, path: str = "") -> dict:
     """Apply on the writer, otherwise queue in this machine's outbox. A human decision is refused off the
     writer (an outbox op never carries human power) instead of being queued to fail later."""

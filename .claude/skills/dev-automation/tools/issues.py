@@ -16,6 +16,7 @@ work/steward/ledger.db ($STEWARD_LEDGER). Nothing here talks to GitLab / Jenkins
     python issues.py decisions [--all]               python issues.py answer <decision> <answer> [--reason R]  (human)
     python issues.py budget <id>                     python issues.py grant <id> <counter> <n> --reason R    (human)
     python issues.py import-outbox                   python issues.py whoami
+    python issues.py backup [--keep 14] [--force]    # bản sao nhất quán: work/steward/backups/ + ledger.sync.db (secret_sync mang đi)
     python issues.py import-memory [--apply --only 1,4]   # draft items from work/memory/MEMORY.md open lines
     python issues.py context [--project P]           # what the SessionStart hook injects
 
@@ -160,6 +161,9 @@ def main(argv=None) -> int:
     p.add_argument("n", type=int)
     p.add_argument("--reason", required=True)
     sub.add_parser("import-outbox")
+    p = sub.add_parser("backup")
+    p.add_argument("--keep", type=int, default=14)
+    p.add_argument("--force", action="store_true")
     sub.add_parser("whoami")
     p = sub.add_parser("import-memory")
     p.add_argument("--apply", action="store_true")
@@ -223,6 +227,8 @@ def main(argv=None) -> int:
                     return _out(lg.grant(a.id, a.counter, a.n, by, a.reason))
             except L.NotWriter as e:
                 raise RuntimeError(f"grant must run on the ledger's writer machine — {e}") from e
+        if a.cmd == "backup":
+            return _out(L.backup(keep=a.keep, force=a.force))
         if a.cmd == "import-outbox":
             with L.Ledger() as lg:
                 return _out(L.import_outbox(lg))

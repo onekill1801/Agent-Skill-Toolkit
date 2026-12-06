@@ -42,7 +42,9 @@ Repo này là **toolset dùng chung**. Workspace project sống ở `./work/` (t
 - `./work/kube/` — kubeconfig; registry trỏ bằng `work:kube/<file>` (đi theo thư mục, không phụ thuộc máy).
 - `./work/memory/` — **kiến thức bền mang theo được** (zip thư mục sang máy khác vẫn còn). Ghi fact bền
   (môi trường, bẫy, quyết định của người dùng) vào ĐÂY + 1 dòng trong `work/memory/MEMORY.md`, không chỉ
-  vào auto-memory của máy. Chỉ mục được nạp ngay dưới đây (máy chưa có `work/` thì bỏ qua):
+  vào auto-memory của máy. **Việc còn mở** (lỗi chưa sửa, MR chưa merge, tính năng dở, quyết định chờ) → sổ
+  steward (`issues add`), KHÔNG ghi thành dòng "chưa xong" trong memory; memory chỉ giữ kiến thức bền + trỏ id sổ.
+  Chỉ mục được nạp ngay dưới đây (máy chưa có `work/` thì bỏ qua):
 
 @work/memory/MEMORY.md
 
@@ -107,6 +109,7 @@ python ../auto-dev/tools/claude_token.py setup <acct> [<acct>...] | check [<acct
 python ../auto-dev/tools/coordinator.py work [--parallel N] [--once] | board | accept <id> [--lane L] | capacity [N] | usage [PCT] | budget [--daily-agent-runs N]   # ĐIỀU PHỐI mọi loại việc trong store (giới hạn song song toàn cục, phụ thuộc, khoá repo) + bảng tiến độ
 python taskstore.py summary | list [--status ...] | show <id> | events [<id>] | add <kind> <ref> | unblock|cancel <id>   # store bền (temp/toolkit.db): task, lease, checkpoint, dừng khi hết quota → chạy tiếp
 python issues.py add --title T [--project P] [--severity S1..S4] [--env E] [--fingerprint F] | list | show <id> | status <id> <to> | note | link | ask | decisions | context   # SỔ STEWARD ⓪ (work/steward/ledger.db): vấn đề + tính năng mỗi project, gộp trùng, ngân sách theo gốc, quyết định chỉ người trả lời (docs/design/repo-steward.md); màn quản lý = dashboard /steward; hook SessionStart bơm việc mở của project theo cwd. Đóng việc cần `--code fixed|not_a_bug|duplicate|obsolete|handed_off|wontfix`. Thấy vấn đề chưa sửa ⇒ `issues add` trước khi kết thúc lượt
+python prod_detect.py run [--service S] [--apply] | install-timer   # PHÁT HIỆN ④ (S1): luật cố định trên work/metrics/<service>/ (5xx, p95, API chậm, log lỗi mới/tăng vọt, pod, Kafka lag, bộ thu mù/ngừng) so cùng giờ các ngày trước → --apply ghi việc vào sổ (gộp theo fingerprint) + nhập outbox + backup sổ/ngày; timer agentkit-prod-detect :25
 python toolkit_metrics.py run [--days 7] [--write] [--alert] | show | install-timer   # ĐO CHÍNH TOOLKIT (§14): sổ (báo nhầm, mở lại, tự xong, tới verified), agent (lượt, token, USD), daemon, feedback → work/metrics/toolkit/<tuần>.json; --alert = luật ngưỡng → việc `toolkit` trong sổ; thẻ chỉ số trên /steward
 python dashboard.py serve [--port 8765] [--read-only]   # GIAO DIỆN WEB (127.0.0.1): việc, tài khoản, review MR, duyệt chờ, daemon, lệnh từng chức năng + FORM CÀI ĐẶT — mở link có #key=… mà lệnh in ra (không key = chỉ xem)
 python toolkit_settings.py list | set KEY VALUE   # cùng danh mục cài đặt ở terminal (chỉ khoá KHÔNG bí mật; set = [WRITE], báo tab cần restart)

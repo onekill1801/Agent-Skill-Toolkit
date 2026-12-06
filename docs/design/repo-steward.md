@@ -369,3 +369,15 @@ Số nền đo 05/12 từ dữ liệu có sẵn (30/10 → 04/12):
 
 Lộ trình: **S1-M** chạy song song S1: (a) ghi token vào `usage`, (b) mã lý do đóng trong ledger,
 (c) job tuần + snapshot, (d) thẻ chỉ số trên `/steward`, (e) luật ngưỡng → việc `toolkit`.
+
+## 15. S1 phát hiện — đã code (06/12)
+
+- `workflows/steward/detect.py` + `prod_detect.py`: luật cố định trên `work/metrics/<service>/*.jsonl`, nền = cùng giờ
+  các ngày trước cùng loại ngày (thiếu nền cuối tuần → ngày thường). Luật: collector/stale (→ `toolkit`), 5xx (2/3 giờ;
+  > 5 % = S1), p95 (2/3 giờ), API chậm, log lỗi mới (mọi ngày nền = 0; kind chung `error` cần ≥ 50), log tăng vọt,
+  pod chưa sẵn sàng / restart, Kafka lag tăng. Fingerprint không chứa giờ → gặp lại = gộp / mở lại.
+- Timer `agentkit-prod-detect` mỗi giờ :25 trên máy thu số (ubuntu-c); mỗi lần chạy cũng nhập outbox + backup sổ/ngày
+  (`work/steward/backups/`, `ledger.sync.db` đi theo secret_sync).
+- Chạy thử ngược 03/12 → 06/12 (82 giờ): 25 việc, ví dụ 04/12 09:00 sau 0.289.45 log error 447 → 25.901/giờ,
+  /org/workload p95 14,2 s; bộ thu mù từ 04/12 15h (Kibana forward mất) — kết quả temp/steward/detect-backtest-20261206.txt.
+- CHƯA: kênh báo tin (S1/S2 mới chỉ hiện trên /steward), dev/sandbox (chưa có số đo), tự hồi (đóng việc khi hết vượt).

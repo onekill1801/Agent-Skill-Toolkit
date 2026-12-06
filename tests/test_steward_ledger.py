@@ -110,6 +110,21 @@ class TestStatus(Base):
             with self.H():
                 pass
 
+    def test_backup_is_consistent_daily_and_rotated(self):
+        self.add(title="giữ lại")
+        r = L.backup()
+        self.assertTrue(r["made"])
+        self.assertFalse(L.backup()["made"])                               # one per day
+        d = os.path.dirname(r["backup"])
+        for i in range(5):
+            Path(d, f"ledger-2026010{i}.db").write_bytes(b"")
+        L.backup(keep=3)
+        self.assertEqual(len([f for f in os.listdir(d) if f.endswith(".db")]), 3)
+        self.assertIn(os.path.basename(r["backup"]), os.listdir(d))         # the newest survives
+        sync = os.path.join(os.path.dirname(L.ledger_path()), "ledger.sync.db")
+        with L.Ledger(sync, read_only=True) as copy:
+            self.assertEqual([i["title"] for i in copy.list("etask", status=None)], ["giữ lại"])
+
     def test_closing_needs_a_close_code(self):                            # §14: false alarms are counted by it
         i = self.add()["id"]
         with self.assertRaises(L.LedgerError):

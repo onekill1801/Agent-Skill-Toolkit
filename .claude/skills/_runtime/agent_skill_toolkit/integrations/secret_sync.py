@@ -24,7 +24,8 @@ import subprocess
 from agent_skill_toolkit.core import filesync, paths, proc
 
 DEFAULT_PATHS = [".env", "work/hosts.json", "work/agents.json", "work/platforms.json", "work/projects.json",
-                 "work/team.json", "work/task_lists.json", "work/kube", "work/memory", "work/secrets", "work/dbeaver"]
+                 "work/team.json", "work/task_lists.json", "work/kube", "work/memory", "work/secrets", "work/dbeaver",
+                 "work/steward/ledger.sync.db"]   # a consistent COPY of the ledger (never the live ledger.db)
 REMOTE_BACKUPS = "temp/secret-sync/backups"
 TIMEOUT = 120
 
