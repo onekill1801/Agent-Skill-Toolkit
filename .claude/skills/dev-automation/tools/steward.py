@@ -192,7 +192,10 @@ def step_analyze(ctx) -> dict:
     item = ctx.outputs["claim"]["item"]
     w = ctx.outputs["worktree"]
     full, events = _item(item["id"])
-    text = agent(ctx, W.analyze_prompt({**item, **{"title": full.get("title", item["title"])}}, events, w["base"]),
+    from agent_skill_toolkit.workflows.steward import learn
+    lessons = learn.recall(item["project"], full.get("title", item["title"]))
+    text = agent(ctx, W.analyze_prompt({**item, **{"title": full.get("title", item["title"])}}, events, w["base"],
+                                       lessons),
                  w["wt"], read_only=True, timeout=int(ctx.data.get("analyze_timeout") or 1500))
     a = W.parse_analysis(text)
     handoff.write(ctx.task["id"], {"analysis": json.dumps(a, ensure_ascii=False, indent=2)})
@@ -420,6 +423,11 @@ def reconcile(st=None) -> dict:
     st = st or store_mod.Store()
     out = {"queued": [], "needs_human": [], "shadow": [], "off": False}
     try:
+        try:                                       # learning loop: human corrections -> feedback records
+            from agent_skill_toolkit.workflows.steward import learn
+            out["learned"] = learn.harvest().get("records", 0)
+        except Exception as e:  # noqa: BLE001 — never blocks the steward
+            out["learned_error"] = f"{type(e).__name__}: {e}"[:200]
         if _off(st):
             out["off"] = True
             return out

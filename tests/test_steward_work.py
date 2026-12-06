@@ -132,6 +132,34 @@ class NotifyTest(Base):
         self.assertIn("S1/S2 1", N.digest_text())
 
 
+class LearnTest(Base):
+    def test_human_corrections_become_feedback_once(self):
+        from agent_skill_toolkit.workflows.steward import learn
+        with L.Ledger() as lg:
+            a = lg.apply(L.new_op("add", "agent:prod_detect", project="etask", title="p95 tăng", source="detect",
+                                  fingerprint="detect:svc:p95", severity="S2"))["id"]
+            b = lg.apply(L.new_op("add", "agent:prod_detect", project="etask", title="log lạ", source="detect",
+                                  fingerprint="detect:svc:log_new:x", severity="S2"))["id"]
+            m = lg.apply(L.new_op("add", "human:cli", project="etask", title="tự ghi", source="cli"))["id"]
+            with human.web_decision("human:dashboard"):
+                lg.apply(L.new_op("status", "human:dashboard", item_id=a, to="closed", reason="tải cao", code="not_a_bug"))
+                lg.apply(L.new_op("severity", "human:dashboard", item_id=b, severity="S4", reason="ồn"))
+                lg.apply(L.new_op("status", "human:dashboard", item_id=m, to="closed", reason="x", code="not_a_bug"))
+            lg.apply(L.new_op("status", "agent:x", item_id=b, to="needs_human", reason="agent"))
+        r1 = learn.harvest()
+        self.assertEqual(r1["records"], 2)                        # own item closed by a human: not a correction
+        self.assertEqual(learn.harvest()["records"], 0)            # cursor + uuid: never twice
+        with open(learn.feedback_path("etask"), encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual({(r["stage"], r["human_action"]) for r in rows}, {("detect", "rejected"), ("triage", "overridden")})
+        self.assertIn("p95", learn.recall("etask", "etask-stats p95 tăng"))
+        with human.web_decision("human:dashboard"):
+            L.submit(L.new_op("status", "human:dashboard", item_id=b, to="planned", reason="thử lại"))
+        self.assertEqual(learn.harvest()["records"], 1)            # retry after needs_human
+        self.assertIn("Past corrections", W.analyze_prompt({"id": "x#1", "project": "etask", "title": "p95"}, [],
+                                                           "develop", learn.recall("etask", "p95")))
+
+
 class FakeGitLab:
     def __init__(self):
         self.mrs, self.created = [], []
