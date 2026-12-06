@@ -243,6 +243,7 @@ class FlowTest(Base):
         self.assertNotIn("Claude", mr["description"])
         notes = " ".join(str(e["data"].get("text")) for e in ev if e["op"] == "note")
         self.assertIn("§6 shadow: không merge", notes)
+        self.assertNotIn("@ None", notes)
         self.assertIn("verify.ladder", notes)
         self.assertIn("work:%s:mr:7" % self.iid, [s["key"] for s in self.sent()])
         with L.Ledger(read_only=True) as lg:

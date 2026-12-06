@@ -361,7 +361,8 @@ def shadow_facts(st, d: dict, mr_iid: int, job_id: str) -> dict:
     me = git(d["wt"], "config", "user.email", check=False)
     authors = set(git(d["wt"], "log", "--format=%ae", f"{d['base_sha']}..HEAD", check=False).split())
     return {"target": mr.get("target_branch"), "default_target": d["base"], "draft": bool(mr.get("draft")
-            or mr.get("work_in_progress")), "head_sha": (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha"),
+            or mr.get("work_in_progress")), "head_sha": (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha")
+            or git(d["wt"], "rev-parse", "HEAD", check=False),          # a fresh MR may not have diff_refs yet
             "verify": _verify_state(st, d), "review": review, "protected": W.protected_hits(d["project"], files),
             "merge_method": proj.get("merge_method") if isinstance(proj, dict) else "",
             "commits_ours": not authors or authors <= {me}, "unresolved": unresolved}
