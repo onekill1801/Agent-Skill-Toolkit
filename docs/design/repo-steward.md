@@ -407,3 +407,29 @@ Người dùng chốt 06/12: kênh báo = **Telegram** (bot thông báo của ch
 - **Giới hạn / chưa làm**: etask chưa có `verify.ladder` ⇒ MR etask luôn "chưa kiểm"; chưa có so test với base (S2.5);
   chưa cặp MR develop + prod; danh tính bot GitLab (Q1) chưa có ⇒ dùng token người dùng; worker vẫn full quyền (§8 hoãn);
   không tự bỏ Draft, không merge.
+
+## 17. S2.5 + vòng học — đã code (07/12)
+
+- **Thang kiểm không cần sửa repo**: `work/policy/<project>.verify.yml` (tin cậy, ngoài repo) dùng khi repo chưa có
+  `verify.ladder`. etask: compile (`systemd-run MemoryMax=6G`, 1 mvn/lúc) → targeted (`affected_tests`,
+  `fallback: name_match`, `base_compare`) → review chéo Codex (`cross_review`, `cache: true`). Chạy thật 07/12 trên
+  nhánh sửa NPE: xanh, compile 90 s + test 94 s + Codex GO 13,6 s.
+- **So với base** (`ladder.base_compare`): test đỏ được chạy lại ở merge-base trong worktree bỏ đi; đỏ cả ở base =
+  có sẵn (không chặn), chỉ đỏ ở nhánh = `new_red`. Không có báo cáo test ⇒ không bao giờ xanh.
+- **Chọn test theo tên** khi chưa có index (`name_matched_tests`); **dùng lại review chéo** theo `git patch-id`
+  (chỉ lưu GO).
+- **Theo MR người quyết** (`follow_mr`): người merge ⇒ item `merged`; đóng không merge ⇒ `needs_human`. Mỗi lần ghi
+  verdict §6 shadow lúc đó vào `work/metrics/toolkit/shadow.jsonl` → chỉ số `shadow` (tỉ lệ khớp, quá chặt, quá lỏng,
+  quá chặt theo luật) + luật cảnh báo `shadow_too_loose` — đây là số đo cổng S3.
+- **Tự hồi**: việc detect im ≥ 6 giờ trên bộ thu khoẻ ⇒ 1 note `[tự hồi]` đề xuất đóng (không tự đóng); digest có mục
+  "Có thể đóng". **Cùng gốc**: việc detect mới cùng service trong 2 giờ ⇒ đề xuất link `same_root` (chưa xác nhận).
+  Bằng chứng p95 kèm "API kéo lên" (xếp theo (p95 − nền) × lượt).
+- **Vòng học** (`steward/learn.py`): sửa của người trên việc agent làm (đóng báo nhầm, đổi mức, ép trạng thái, [Làm] lại
+  sau `needs_human`, merge/đóng MR) → `work/feedback/<p>.jsonl` (schema `feedback.py`, chống trùng theo uuid sự kiện);
+  prompt phân tích nhận các bài học liên quan làm DỮ LIỆU.
+- **MR cặp nhánh phát hành**: `work/policy/<project>.steward.json` `{"pair_branch": "prod"}` ⇒ sau MR develop, cắt
+  nhánh `<branch>-prod` từ `origin/prod`, `cherry-pick -x`, chỉ mở MR **Draft** khi patch-id trùng bản develop; xung
+  đột / khác patch ⇒ note cho người, MR develop vẫn đứng. Không merge. Chưa bật cho etask (chờ người dùng).
+- **Chưa làm (cần người dùng)**: [Làm] thật đầu tiên trên sổ (GitLab + review ② thật chưa chứng minh end-to-end);
+  S3 tự merge (≥ 2 tuần shadow + Q4 semi-linear); Q1 danh tính bot; §8 ranh giới quyền worker; bộ thu dev/sandbox;
+  đo token Codex trong thang kiểm.
