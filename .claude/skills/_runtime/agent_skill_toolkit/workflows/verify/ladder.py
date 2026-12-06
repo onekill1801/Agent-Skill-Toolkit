@@ -13,12 +13,17 @@ the branch under test, whose author could change the commands):
           format: maven                    # maven | unittest | pytest | raw
           run: mvnw.cmd -q test -Dtest={tests_csv}
           covered_by: suite                # if selection is unavailable, `suite` (later) covers it
+          fallback: name_match             # ... or pick tests by name (Foo.java -> Foo*Test.java) instead
+          junit: target/surefire-reports/TEST-*.xml   # per-case evidence (needed by base_compare)
+          base_compare: true               # red? run those cases on the BASE commit: red there too =
+                                           # pre-existing (passes, listed); only NEW reds stay red
         suite:
           run: mvnw.cmd -q test
           full_suite: true                 # the only kind of rung `covered_by` may point at
         review:
           kind: cross_review               # another model reviews the diff until GO
           role: review_cross
+          cache: true                      # a GO is reused for the same `git patch-id` (rebase w/o conflict)
       budgets:
         max_fix_rounds_per_rung: 3
         max_fix_rounds_total: 8
@@ -352,11 +357,28 @@ def rung_cmd(ctx, rung: dict, job: dict) -> dict:
     return res
 
 
+def name_matched_tests(repo: str, files: list) -> list:
+    """Fallback selection without an index: the test files the diff touches + tests named after each changed
+    source class (`Foo.java` -> `Foo*Test.java`, `FooTest`, `FooIT`). Deterministic, never 'none' by accident."""
+    changed = [f for f in files if TEST_FILE.search(f)]
+    stems = {os.path.splitext(os.path.basename(f))[0] for f in files if not TEST_FILE.search(f)
+             and f.endswith((".java", ".kt", ".py", ".ts", ".js", ".go"))}
+    if not stems:
+        return sorted(set(changed))
+    tracked = git(repo, "ls-files").splitlines()
+    hits = [t for t in tracked if TEST_FILE.search(t)
+            and any(os.path.basename(t).startswith(s) for s in stems)]
+    return sorted(set(changed + hits))
+
+
 def rung_affected(ctx, rung: dict, job: dict) -> dict:
     files = _changed_files(job["repo"], job["base"])
     if not files:
         return {"passed": True, "skipped": "no changed files"}
     tests = _affected(job["repo"], files)
+    selection = "codegraph"
+    if tests is None and rung.get("fallback") == "name_match":
+        tests, selection = name_matched_tests(job["repo"], files), "name_match"
     if tests is None:
         if rung.get("covered_by"):
             return {"passed": True, "skipped": f"test selection unavailable — `{rung['covered_by']}` covers it"}
@@ -365,8 +387,54 @@ def rung_affected(ctx, rung: dict, job: dict) -> dict:
     tests = format_tests(tests, rung.get("format", "raw"))
     if not tests:
         return {"passed": True, "skipped": "no test affected by the diff", "changed": len(files)}
-    res = _exec(ctx, job["repo"], _expand(argv_of(rung["run"]), tests), int(rung.get("timeout", 3600)))
-    return {**res, "tests": tests[:50]}
+    if rung.get("junit"):
+        err = clear_junit(job["repo"], rung["junit"])
+        if err:
+            return {"passed": False, "fixable": False, "summary": err}
+    t0 = time.time()
+    argv = argv_of(rung["run"])
+    res = _exec(ctx, job["repo"], _expand(argv, tests), int(rung.get("timeout", 3600)))
+    res.update(tests=tests[:50], selection=selection)
+    if rung.get("junit"):
+        ran = parse_junit(job["repo"], rung["junit"], t0)
+        res["tests_summary"] = {k: sum(1 for t in ran if t["status"] == k) for k in ("passed", "failure", "error", "skipped")}
+        if not res["passed"] and rung.get("base_compare"):
+            res = base_compare(ctx, rung, job, argv, ran, res)
+    return res
+
+
+def base_compare(ctx, rung: dict, job: dict, argv: list, ran: list, res: dict) -> dict:
+    """S2.5 'so với base': the cases red on HEAD are run again on the BASE commit (same command, same
+    config, a throw-away worktree). Red on base too = pre-existing, not this change's fault -> the rung passes
+    and says so. Red only on HEAD = a NEW red -> stays red, the fixer sees only those. No JUnit evidence for a
+    red run (build broke, reports missing) -> stays red: not running is never green."""
+    red = [t for t in ran if t["status"] in ("failure", "error")]
+    if not red:
+        return {**res, "base_compare": "no failed test case in the reports — compile/run error, not compared"}
+    classes = sorted({t["classname"].rsplit(".", 1)[-1] for t in red if t["classname"]})
+    base_sha = git(job["repo"], "merge-base", job["base"], "HEAD")
+    tmp = os.path.join(paths.state_dir("verify-base"), f"{ctx.task['id']}-{base_sha[:10]}")
+    if os.path.isdir(tmp):
+        git(job["repo"], "worktree", "remove", "--force", tmp, check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+    git(job["repo"], "worktree", "add", "--detach", tmp, base_sha)
+    try:
+        t0 = time.time()
+        bres = _exec(ctx, tmp, _expand(argv, classes), int(rung.get("timeout", 3600)))
+        base_ran = {t["id"]: t["status"] for t in parse_junit(tmp, rung["junit"], t0)}
+    finally:
+        git(job["repo"], "worktree", "remove", "--force", tmp, check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+    new = [t["id"] for t in red if base_ran.get(t["id"]) not in ("failure", "error")]
+    old = [t["id"] for t in red if t["id"] not in new]
+    if not new:
+        return {**res, "passed": True, "summary": "", "base_compare": "all red cases are red on base too",
+                "preexisting": old[:50], "base_sha": base_sha, "base_seconds": bres.get("seconds")}
+    lines = [f"NEW red (green or absent on base {base_sha[:10]}): " + ", ".join(new[:30])]
+    if old:
+        lines.append(f"(already red on base, ignore: {', '.join(old[:20])})")
+    return {**res, "summary": "\n".join(lines) + "\n" + (res.get("summary") or ""), "new_red": new[:50],
+            "preexisting": old[:50], "base_sha": base_sha}
 
 
 REVIEW_PROMPT = """You are a strict code reviewer. Review ONLY the diff below ({base}..HEAD of {branch}),
@@ -440,10 +508,26 @@ def split_diff(diff: str, limit: int) -> list:
     return units
 
 
+def patch_id(repo: str, base: str) -> str:
+    """Stable identity of the change itself: a rebase without conflicts keeps it, any edit changes it."""
+    diff = git(repo, "diff", f"{base}...HEAD")
+    if not diff.strip():
+        return ""
+    p = subprocess.run(["git", "-C", repo, "patch-id", "--stable"], input=diff, capture_output=True, text=True,
+                       timeout=120)
+    return (p.stdout.split() or [""])[0]
+
+
 def rung_cross_review(ctx, rung: dict, job: dict) -> dict:
     diff = git(job["repo"], "diff", f"{job['base']}...HEAD")          # errors propagate (F.2 #4)
     if not diff.strip():
         return {"passed": True, "skipped": "empty diff"}
+    pid = patch_id(job["repo"], job["base"]) if rung.get("cache", True) else ""
+    ckey = f"verify.xreview.{rung.get('role', 'review_cross')}.{pid}" if pid else ""
+    if ckey:
+        cached = ctx.store.get_setting(ckey)
+        if cached:
+            return {**json.loads(cached), "cached": True, "patch_id": pid}
     units = split_diff(diff, int(rung.get("max_diff_chars", 120000)))
     findings, verdicts = [], []
     for n, unit in enumerate(units, 1):
@@ -460,8 +544,11 @@ def rung_cross_review(ctx, rung: dict, job: dict) -> dict:
     passed = all(x == "GO" for x in verdicts) and not high
     summary = "\n".join(f"- [{f.get('severity')}] {f.get('file')}:{f.get('line')} {f.get('title')}: "
                         f"{str(f.get('detail', ''))[:300]}" for f in findings[:20] if isinstance(f, dict))
-    return {"passed": passed, "verdict": "GO" if passed else "NO-GO", "parts": len(units),
-            "findings": len(findings), "summary": "" if passed else summary}
+    out = {"passed": passed, "verdict": "GO" if passed else "NO-GO", "parts": len(units),
+           "findings": len(findings), "summary": "" if passed else summary}
+    if ckey and passed:                  # only a GO is reused: a NO-GO must be looked at again after a fix
+        ctx.store.set_setting(ckey, json.dumps(out, ensure_ascii=False), by="verify")
+    return {**out, "patch_id": pid}
 
 
 # ----------------------------------------------------------------------------- AC coverage (F.3)

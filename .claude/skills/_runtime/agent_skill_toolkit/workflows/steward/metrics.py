@@ -203,6 +203,49 @@ def feedback_metrics(since: float, until: float, folder: str = "") -> dict:
 
 # ----------------------------------------------------------------------------- snapshot + rules
 
+def shadow_path() -> str:
+    return os.path.join(paths.work_dir(), "metrics", "toolkit", "shadow.jsonl")
+
+
+def record_shadow_outcome(row: dict, path: str = "") -> None:
+    """One line per steward MR a HUMAN decided (merged / closed): what §6 shadow said at that head vs what the
+    human did. S3 (auto-merge develop) is allowed only after 2 weeks where these agree (§6 'bật hai giai đoạn')."""
+    p = path or shadow_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(json.dumps({**row, "at": row.get("at") or time.time()}, ensure_ascii=False) + "\n")
+
+
+def shadow_metrics(since: float, until: float, path: str = "") -> dict:
+    """agree = shadow 'would merge' and the human merged, or shadow 'no' and the human closed / did not merge
+    as-is. too_strict = human merged what shadow refused (the reasons tell which rule); too_loose = shadow would
+    merge but the human closed it — the dangerous kind."""
+    rows = []
+    try:
+        with open(path or shadow_path(), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if since <= float(r.get("at") or 0) < until:
+                    rows.append(r)
+    except OSError:
+        return {"measured": False}
+    if not rows:
+        return {"measured": False}
+    agree = sum(1 for r in rows if bool(r.get("would_merge")) == (r.get("human") == "merged"))
+    strict = [r for r in rows if not r.get("would_merge") and r.get("human") == "merged"]
+    loose = [r for r in rows if r.get("would_merge") and r.get("human") != "merged"]
+    why = {}
+    for r in strict:
+        for x in r.get("reasons") or []:
+            key = x.split(" (§")[-1].rstrip(")") if "(§" in x else x[:40]
+            why[key] = why.get(key, 0) + 1
+    return {"measured": True, "decided": len(rows), "agree": agree, "agree_rate": round(agree / len(rows), 3),
+            "too_strict": len(strict), "too_loose": len(loose), "strict_by_rule": why}
+
+
 def compute(days: float = 7, until: float = None, sources: dict = None) -> dict:
     until = float(until or time.time())
     since = until - days * DAY
@@ -214,6 +257,7 @@ def compute(days: float = 7, until: float = None, sources: dict = None) -> dict:
         "store": store_metrics(since, until, s.get("store", "")),
         "daemons": daemon_metrics(since, until, s.get("daemons", "")),
         "feedback": feedback_metrics(since, until, s.get("feedback", "")),
+        "shadow": shadow_metrics(since, until, s.get("shadow", "")),
         "unmeasured": ["debate rounds (temp/codex/* — kết quả chưa ghi vào store)",
                        "review finding accepted / rejected (review.json — chưa gộp)"],
     }
@@ -254,6 +298,9 @@ RULES = {
                         f"{_g(m,'feedback','records')} bản ghi feedback"
                         if (_g(m, "ledger", "human_events") or 0) >= MIN_SAMPLE
                         and (_g(m, "feedback", "records") or 0) == 0 else None),
+    "shadow_too_loose": ("Steward: luật merge §6 (shadow) lẽ ra merge MR mà bạn đã đóng — chưa được bật S3",
+                         lambda m, p: f"{_g(m,'shadow','too_loose')}/{_g(m,'shadow','decided')} MR"
+                         if (_g(m, "shadow", "too_loose") or 0) > 0 else None),
     "decisions_waiting": ("Toolkit: quyết định chờ người quá lâu",
                           lambda m, p: f"{_g(m,'ledger','decisions_open')} quyết định mở, trung vị "
                           f"{_g(m,'ledger','decision_age_h_median')} giờ"

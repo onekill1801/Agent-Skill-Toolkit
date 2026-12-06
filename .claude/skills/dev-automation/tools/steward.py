@@ -20,6 +20,7 @@ import base64
 import json
 import os
 import platform
+import re
 import runpy
 import socket
 import subprocess
@@ -229,6 +230,20 @@ def _verify_mod():
     return verify
 
 
+def policy_spec(project: str, wt: str, base: str) -> str:
+    """'' when the repo's own .agent/project.yml (at the base ref) has a verify.ladder — it wins; else the
+    toolkit's trusted file work/policy/<project>.verify.yml when present; else '' (verify.start then fails
+    with 'no verify.ladder' and the MR says "chưa kiểm")."""
+    try:
+        txt = git(wt, "show", f"origin/{base}:.agent/project.yml", check=False)
+        if re.search(r"(?m)^verify:\s*$", txt) and re.search(r"(?m)^\s+ladder:\s*$", txt):
+            return ""
+    except Exception:  # noqa: BLE001
+        pass
+    p = os.path.join(paths.work_dir(), "policy", f"{project}.verify.yml")
+    return p if os.path.isfile(p) else ""
+
+
 def step_handoff(ctx) -> dict:
     """Queue the verify ladder (when the repo declares one) and the delivery that depends on it."""
     item = ctx.outputs["claim"]["item"]
@@ -237,7 +252,8 @@ def step_handoff(ctx) -> dict:
     vtask, vnote = "", ""
     try:
         v = _verify_mod()
-        vtask = v.start(w["wt"], f"origin/{w['base']}", "", ROLE, False)["task_id"]
+        vtask = v.start(w["wt"], f"origin/{w['base']}", policy_spec(item["project"], w["wt"], w["base"]),
+                        ROLE, False)["task_id"]
     except Exception as e:  # noqa: BLE001 — no ladder / bad spec: delivery says "chưa kiểm", never "xanh"
         vnote = f"{type(e).__name__}: {e}"[:300]
     data = {"item_id": item["id"], "project": item["project"], "wt": w["wt"], "branch": w["branch"],
@@ -440,6 +456,10 @@ def reconcile(st=None) -> dict:
                 if not d:
                     continue
                 try:
+                    done = follow_mr(st, it, d, m["iid"])
+                    if done:
+                        out.setdefault("decided", []).append(done)
+                        continue
                     v = record_shadow(st, it, d, m["iid"], _review_job(st, d))
                     out["shadow"].append({"item": it["id"], "mr": m["iid"], "would_merge": v["would_merge"]})
                 except Exception as e:  # noqa: BLE001 — GitLab down: try next round
@@ -448,6 +468,39 @@ def reconcile(st=None) -> dict:
     finally:
         if own:
             st.close()
+
+
+def follow_mr(st, item: dict, d: dict, iid) -> dict:
+    """The HUMAN decided the steward's MR on GitLab: merged -> item `merged`; closed unmerged -> `needs_human`.
+    Either way the last §6 shadow verdict at that head is written next to the decision (S3 gate metric)."""
+    api = gl()
+    with api.project_scope(d["gitlab_project_id"]), api.token_scope(gitlab_token()):
+        mr = api.get_merge_request(iid)
+    state = (mr or {}).get("state")
+    if state not in ("merged", "closed"):
+        return {}
+    key = f"steward.decided.{item['id']}.{iid}"
+    if st.get_setting(key):
+        return {}
+    try:
+        verdict = record_shadow(st, item, d, iid, _review_job(st, d))      # the verdict at the decided head
+    except Exception:  # noqa: BLE001
+        verdict = {"would_merge": None, "reasons": ["không chấm được lúc người quyết"]}
+    from agent_skill_toolkit.workflows.steward import metrics as M
+    by = ((mr.get("merged_by") or mr.get("closed_by") or {}) or {}).get("username") or ""
+    M.record_shadow_outcome({"item": item["id"], "mr": iid, "human": state, "by": by,
+                             "would_merge": verdict.get("would_merge"), "reasons": verdict.get("reasons", []),
+                             "head": (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha")})
+    if state == "merged":
+        move(item["id"], "merged", f"MR !{iid} merged bởi {by or 'người'}")
+    else:
+        move(item["id"], "needs_human", f"MR !{iid} bị đóng không merge (bởi {by or 'người'})")
+    agree = verdict.get("would_merge") == (state == "merged")
+    note(item["id"], f"Người {('merge' if state == 'merged' else 'đóng')} !{iid}; §6 shadow lúc đó: "
+                     f"{'lẽ ra merge' if verdict.get('would_merge') else 'không merge'} → "
+                     f"{'KHỚP' if agree else 'LỆCH'} — " + "; ".join(verdict.get("reasons") or [])[:600])
+    st.set_setting(key, state, by=W.BY)
+    return {"item": item["id"], "mr": iid, "human": state, "agree": agree}
 
 
 def _deliver_data(st, item_id: str, iid) -> dict:

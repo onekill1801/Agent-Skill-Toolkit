@@ -275,6 +275,31 @@ class FlowTest(Base):
         DB.do_steward({"action": "switch", "on": True})
         self.assertFalse(DB.read_steward_runs()["off"])
 
+    def test_human_merge_is_followed_and_compared_with_shadow(self):
+        self.plan()
+        self.drain()
+        self.gl.mrs[0].update(state="merged", merged_by={"username": "me"})
+        with S.Store() as st:
+            rec = self.ST.reconcile(st)
+        self.assertEqual(rec["decided"], [{"item": self.iid, "mr": 7, "human": "merged", "agree": False}])
+        it, ev = self.item()
+        self.assertEqual(it["status"], "merged")
+        self.assertIn("LỆCH", " ".join(str(e["data"].get("text")) for e in ev if e["op"] == "note"))
+        from agent_skill_toolkit.workflows.steward import metrics as M
+        sh = M.compute(7)["shadow"]
+        self.assertEqual((sh["decided"], sh["agree"], sh["too_strict"], sh["too_loose"]), (1, 0, 1, 0))
+        self.assertTrue(sh["strict_by_rule"])
+        self.assertEqual(self.drain().get("decided"), None)                   # once only
+
+    def test_human_close_goes_to_needs_human(self):
+        self.plan()
+        self.drain()
+        self.gl.mrs[0].update(state="closed", closed_by={"username": "me"})
+        with S.Store() as st:
+            rec = self.ST.reconcile(st)
+        self.assertTrue(rec["decided"][0]["agree"])                          # shadow said no, human closed
+        self.assertEqual(self.item()[0]["status"], "needs_human")
+
     def test_unverified_human_label_is_not_work(self):
         self.plan(by_human=False)
         self.drain()
