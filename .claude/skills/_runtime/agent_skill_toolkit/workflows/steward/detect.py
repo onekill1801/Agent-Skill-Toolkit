@@ -146,6 +146,22 @@ def _det(service, project, rule, key, severity, title, evidence, env="prod"):
             "evidence": evidence}
 
 
+def top_paths(rec: dict, base: list, n: int = 5) -> str:
+    """The APIs that pushed the hour's p95 up: ranked by (p95 - baseline p95) x requests, so a busy API that
+    got slower beats a rare one that is always slow. Evidence for whoever must find the cause in code."""
+    rows = []
+    for path, cur in ((rec.get("ingress") or {}).get("by_path_raw") or {}).items():
+        req, p = cur.get("requests") or 0, cur.get("p95")
+        if req < 10 or not p:
+            continue
+        olds = [((b["ingress"].get("by_path_raw") or {}).get(path) or {}).get("p95") for b in base]
+        bp = _med([o for o in olds if o])
+        rows.append(((p - (bp or 0)) * req, path, p, bp, req))
+    rows = sorted((r for r in rows if r[0] > 0), reverse=True)[:n]
+    return "; ".join(f"{path} p95 {p:.2f} s (nền {'%.2f s' % bp if bp else 'mới'}, {req} req)"
+                     for _, path, p, bp, req in rows)
+
+
 def check_service(service: str, recs: list, dps: list = None, now: dt.datetime = None) -> dict:
     now = now or dt.datetime.now(VN)
     project = SERVICE_PROJECT.get(service, service)
@@ -183,6 +199,9 @@ def check_service(service: str, recs: list, dps: list = None, now: dt.datetime =
         if bp and p and p > max(1.5 * bp, bp + 0.5):
             hitsp += 1
             evp = f"{r['hour']}: p95 {p:.2f} s (nền {bp:.2f} s, {len(base)} ngày cùng giờ)"
+            tp = top_paths(r, base)
+            if tp:
+                evp += f" · API kéo lên: {tp}"
     if hits5 >= 2:
         sev = "S1" if top5 > 0.05 else "S2"
         out.append(_det(service, project, "5xx", "", sev, f"{service} prod: tỷ lệ 5xx tăng", ev5 + dep))

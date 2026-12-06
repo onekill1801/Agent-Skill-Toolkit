@@ -77,6 +77,19 @@ class DetectTest(unittest.TestCase):
         self.assertIn("0.300.45", res["detections"][0]["evidence"])
         self.assertEqual(res["detections"][0]["fingerprint"], "detect:svc:p95")    # no hour: dedupes
 
+    def test_p95_evidence_names_the_apis(self):
+        fast = {"/api/a": {"requests": 500, "p95": 0.3}, "/api/b": {"requests": 400, "p95": 0.4},
+                "/api/rare": {"requests": 5, "p95": 30}}
+        slow = {"/api/a": {"requests": 500, "p95": 4.0}, "/api/b": {"requests": 400, "p95": 0.4},
+                "/api/new": {"requests": 50, "p95": 2.0}, "/api/rare": {"requests": 5, "p95": 30}}
+        recs = history(lambda d, h, base: rec(d, h, ing(p95=0.5 if base else 2.0, paths=fast if base else slow)))
+        ev = next(d for d in self.check(recs)["detections"] if d["rule"] == "p95")["evidence"]
+        self.assertIn("/api/a p95 4.00 s (nền 0.30 s, 500 req)", ev)
+        self.assertIn("/api/new p95 2.00 s (nền mới", ev)
+        self.assertLess(ev.index("/api/a"), ev.index("/api/new"))
+        self.assertNotIn("/api/b", ev)
+        self.assertNotIn("/api/rare", ev)
+
     def test_low_traffic_is_ignored(self):
         recs = history(lambda d, h, base: rec(d, h, ing(req=1000 if base else 50, p95=0.5 if base else 9)))
         self.assertEqual(self.check(recs)["detections"], [])
