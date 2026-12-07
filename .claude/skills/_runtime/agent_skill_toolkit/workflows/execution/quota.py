@@ -44,7 +44,11 @@ _PHRASES = [
 _ENVELOPE = _PREFIX + r'(?:\d{3}\s*)?\{\s*(?:"type"\s*:\s*"error"\s*,\s*)?"error"\s*:\s*\{[^{}]*'
 _JSON_ERR = (_ENVELOPE + r'"(?:type|code)"\s*:\s*"(?:rate_limit_error|overloaded_error|insufficient_quota|'
              r'rate_limit_exceeded)"')
-_QUOTA = [_PREFIX + "(?:" + "|".join(_PHRASES) + r")(?=$|[\s.,;:!)|·-])", _JSON_ERR]
+# claude CLI --output-format json: ONE result line, the limit phrase sits inside "result" (not at line
+# start), e.g. {"type":"result",...,"is_error":true,...,"api_error_status":429,...,"api_error":"usage_limit_reached"}.
+# The agent's own text is a JSON string there (quotes escaped), so these bare keys only come from the CLI.
+_CLI_RESULT = r'"is_error"\s*:\s*true[^\n]*"api_error_status"\s*:\s*(?:429|529)\b'
+_QUOTA = [_PREFIX + "(?:" + "|".join(_PHRASES) + r")(?=$|[\s.,;:!)|·-])", _JSON_ERR, _CLI_RESULT]
 _AUTH = [
     _PREFIX + r"(?:not logged in|please (?:log ?in|run .{0,20}login)|invalid (?:x-)?api[ _-]?key|"
               r"oauth token (?:has )?expired|401\b[^\n]{0,40}(?:unauthori[sz]ed|authentication)|"
@@ -54,7 +58,7 @@ _AUTH = [
               r"login (?:has )?reached its time limit)",
     _ENVELOPE + r'"type"\s*:\s*"authentication_error"',
 ]
-_LIMIT_KIND = [("overloaded", r"overloaded|\b529\b"), ("rate_limit", r"rate[ _-]?limit|too many requests|\b429\b"),
+_LIMIT_KIND = [("usage_limit", r"usage_limit_reached"), ("overloaded",r"overloaded|\b529\b"), ("rate_limit", r"rate[ _-]?limit|too many requests|\b429\b"),
                ("usage_limit", r".")]
 
 TAIL_LINES = 12
