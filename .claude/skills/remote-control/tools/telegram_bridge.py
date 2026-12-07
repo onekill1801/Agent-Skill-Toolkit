@@ -416,6 +416,32 @@ def _deliver(chat, result_text):
 
 
 # ── command + update handling ─────────────────────────────────────
+def _machine_cmd(args) -> str:
+    """/may = which machine runs the toolkit (S4, dev-automation/tools/runner.py); /may <máy> = switch until
+    the next schedule boundary. Runs the CLI so the bridge stays decoupled from the runtime."""
+    import html as _h
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+    argv = [sys.executable, os.path.join(root, "agentkit.py"), "runner"]
+    argv += ["switch", args[0]] if args else ["status", "--json"]
+    try:
+        cp = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=300)
+        txt = cp.stdout.strip()
+        out = json.loads(txt[txt.index("{"):]) if "{" in txt else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return f"⚠️ runner lỗi: {_h.escape(str(e))[:300]}"
+    if out.get("error"):
+        return f"⚠️ {_h.escape(str(out.get('message')))[:400]}"
+    cell = out.get("cell") or {}
+    if not cell:
+        return "Chưa có ô runner — toolkit chạy một máy."
+    des = out.get("desired") or {}
+    head = f"🖥 Máy chạy: <b>{_h.escape(str(cell.get('runner')))}</b> (epoch {cell.get('epoch')}, {cell.get('phase')})"
+    if args:
+        return head + f"\nĐã yêu cầu chuyển sang <b>{_h.escape(args[0])}</b> — Windows thực hiện ở tick kế tiếp."
+    return head + (f"\nTheo {_h.escape(str(des.get('why')))}: {_h.escape(str(des.get('machine')))}" if des else "")
+
+
+
 def _handle_command(chat, text) -> bool:
     cmd = text.strip().split()[0].lower()
     if cmd in ("/start", "/help"):
@@ -428,10 +454,14 @@ def _handle_command(chat, text) -> bool:
             "• /new — phiên mới (xóa ngữ cảnh, bắt đầu sạch)\n"
             "• /session — xem phiên hiện tại (số lượt, chạy bao lâu)\n"
             "• /hosts — danh sách máy SSH\n"
+            "• /may [windows|ubuntu-c] — máy đang chạy toolkit / chuyển máy\n"
             "• /whoami — chat_id của bạn")
         return True
     if cmd == "/whoami":
         _send(chat, f"chat_id của bạn: <code>{chat}</code>")
+        return True
+    if cmd in ("/may", "/machine"):
+        _send(chat, _machine_cmd(text.strip().split()[1:]))
         return True
     if cmd in ("/new", "/reset", "/clear"):
         _save_session(chat, None)

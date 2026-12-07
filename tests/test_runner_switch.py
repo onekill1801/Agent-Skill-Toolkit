@@ -208,6 +208,20 @@ class Pure(unittest.TestCase):
             self.assertTrue(R.local_state()["runner"])
             self.assertTrue(R.is_runner())
 
+    def test_dashboard_shows_runner_and_switches(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env_for(d)):
+            os.makedirs(os.path.join(d, "work", "steward"))
+            R.write_cell({"hub": "ubuntu-c", "runner": "ubuntu-c", "epoch": 1, "phase": "steady",
+                          "machines": {"ubuntu-c": L.machine_id(), "windows": "m-win"}, "schedule": {}})
+            import dashboard as DB
+            v = DB.read_runner()
+            self.assertEqual((v["runner"], v["machines"], v["this"]["runner"]), ("ubuntu-c", ["ubuntu-c", "windows"], True))
+            res = DB.do_steward({"action": "machine", "machine": "windows"})
+            self.assertEqual(res["runner"]["desired"]["machine"], "windows")
+            self.assertEqual(R.read_cell()["want"]["by"], "human:dashboard")
+            with self.assertRaises(ValueError):                                  # unknown machine -> 400
+                DB.do_steward({"action": "machine", "machine": "mac"})
+
     def test_bad_hold_value_claims_nothing(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env_for(d)):
             with S.Store() as st:

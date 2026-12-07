@@ -503,7 +503,24 @@ def do_token(body: dict) -> dict:
 
 
 # ---------- steward ledger (docs/design/repo-steward.md §4, management screen) ----------
-STEWARD_ACTIONS = ("work", "status", "severity", "note", "link", "answer", "grant", "add", "set", "switch")
+STEWARD_ACTIONS = ("work", "status", "severity", "note", "link", "answer", "grant", "add", "set", "switch", "machine")
+
+
+def read_runner() -> dict:
+    """S4: which machine runs the toolkit now, which one the schedule wants, and this machine's role."""
+    from agent_skill_toolkit.workflows.steward import runner as R
+    try:
+        cell = R.read_cell()
+        if not cell:
+            return {"exists": False}
+        s = {**R.DEFAULT_SCHEDULE, **(cell.get("schedule") or {})}
+        return {"exists": True, "runner": cell.get("runner"), "phase": cell.get("phase"), "epoch": cell.get("epoch"),
+                "machines": sorted(cell.get("machines") or {}), "desired": R.desired(cell),
+                "handoff": cell.get("handoff"), "want": cell.get("want"), "this": R.local_state(cell),
+                "schedule": f"T{','.join(str(d + 2) for d in s['work_days'])} {s['from']}–{s['to']} → "
+                            f"{s['work_machine']}, còn lại → {s['other_machine']}"}
+    except Exception as e:  # noqa: BLE001 — a broken cell must not hide the screen
+        return {"exists": True, "error": f"{type(e).__name__}: {e}"[:300]}
 
 
 def read_steward_runs(item_id: str = "") -> dict:
@@ -561,7 +578,7 @@ def read_steward(project: str = "", status: str = "open", kind: str = "") -> dic
                 "transitions": {k: list(v) for k, v in L.TRANSITIONS.items()}, "severities": list(L.SEVERITIES),
                 "rels": list(L.LINK_RELS), "budget_counters": list(L.BUDGET_LIMITS),
                 "close_codes": list(L.CLOSE_CODES), "terminal": list(L.TERMINAL),
-                "toolkit_metrics": read_toolkit_metrics(), "runs": read_steward_runs(),
+                "toolkit_metrics": read_toolkit_metrics(), "runs": read_steward_runs(), "runner": read_runner(),
                 "writer": {**w, "is_writer": (not w["machine_id"]) or w["machine_id"] == w["me"]}}
     finally:
         lg.close()
@@ -601,6 +618,12 @@ def do_steward(body: dict) -> dict:
                 else:
                     st.set_setting(W.OFF_KEY, time.strftime("%Y-%m-%dT%H:%M:%S"), by=by)
             return {"steward": "on" if on else "off"}
+        if action == "machine":                       # S4: switch the machine that runs (until the next boundary)
+            import runner as RN
+            res = RN.cmd_switch(type("A", (), {"machine": str(body.get("machine") or "")})())
+            if isinstance(res, dict) and res.get("error"):
+                raise RuntimeError(str(res.get("message")))
+            return {"runner": read_runner()}
         if action == "grant":
             try:
                 with L.Ledger() as lg:

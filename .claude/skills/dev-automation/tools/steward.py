@@ -558,6 +558,14 @@ def reconcile(st=None) -> dict:
                 d = _deliver_data(st, it["id"], m.get("iid"))
                 if not d:
                     continue
+                if m.get("pair_of"):                # release-branch pair: only noted, never drives the item
+                    try:
+                        done = follow_pair(st, it, d, m)
+                        if done:
+                            out.setdefault("decided", []).append(done)
+                    except Exception as e:  # noqa: BLE001
+                        out["shadow"].append({"item": it["id"], "mr": m.get("iid"), "error": str(e)[:200]})
+                    continue
                 try:
                     done = follow_mr(st, it, d, m["iid"])
                     if done:
@@ -571,6 +579,27 @@ def reconcile(st=None) -> dict:
     finally:
         if own:
             st.close()
+
+
+def follow_pair(st, item: dict, d: dict, m: dict) -> dict:
+    """The release-branch pair MR (step_pair) decided by a human: a note + a message; the item's status
+    follows the develop MR only (prod is never merged by the steward, so no §6 shadow either)."""
+    api = gl()
+    with api.project_scope(d["gitlab_project_id"]), api.token_scope(gitlab_token()):
+        mr = api.get_merge_request(m["iid"])
+    state = (mr or {}).get("state")
+    if state not in ("merged", "closed"):
+        return {}
+    key = f"steward.decided.{item['id']}.{m['iid']}"
+    if st.get_setting(key):
+        return {}
+    by = ((mr.get("merged_by") or mr.get("closed_by") or {}) or {}).get("username") or "người"
+    what = "merged" if state == "merged" else "đóng không merge"
+    note(item["id"], f"MR cặp {m.get('target') or ''} !{m['iid']} {what} bởi {by} (cặp của !{m.get('pair_of')})")
+    N.send(W.work_text(item, "mr", f"MR cặp {m.get('target') or ''} !{m['iid']} {what} bởi {by}",
+                       mr.get("web_url") or m.get("url") or ""), key=f"work:{item['id']}:pair:{m['iid']}:{state}")
+    st.set_setting(key, state, by=W.BY)
+    return {"item": item["id"], "mr": m["iid"], "human": state, "pair": True}
 
 
 def follow_mr(st, item: dict, d: dict, iid) -> dict:

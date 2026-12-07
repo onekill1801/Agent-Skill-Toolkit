@@ -182,7 +182,7 @@ class FakeGitLab:
         return m
 
     def get_merge_request(self, iid):
-        return self.mrs[0]
+        return next((m for m in self.mrs if m["iid"] == iid), self.mrs[0])
 
     def project_info(self):
         return {"merge_method": "merge"}
@@ -312,6 +312,27 @@ class FlowTest(Base):
         self.assertEqual(it["status"], "in_review")
         self.drain()
         self.assertEqual(len(self.gl.created), 2)                               # idempotent
+
+    def test_pair_decision_is_noted_but_only_develop_moves_the_item(self):
+        self.pair_policy()
+        self.plan()
+        self.drain()
+        prod = [m for m in self.gl.mrs if m["target_branch"] == "prod"][0]
+        prod.update(state="merged", merged_by={"username": "lead"})
+        with S.Store() as st:
+            rec = self.ST.reconcile(st)
+        self.assertIn({"item": self.iid, "mr": prod["iid"], "human": "merged", "pair": True}, rec["decided"])
+        it, ev = self.item()
+        self.assertEqual(it["status"], "in_review")                                 # prod merge ≠ item merged
+        self.assertIn(f"MR cặp prod !{prod['iid']} merged bởi lead",
+                      " ".join(str(e["data"].get("text")) for e in ev if e["op"] == "note"))
+        with S.Store() as st:
+            self.assertFalse(self.ST.reconcile(st).get("decided"))                   # once only
+        [m for m in self.gl.mrs if m["target_branch"] == "develop"][0].update(state="merged",
+                                                                            merged_by={"username": "me"})
+        with S.Store() as st:
+            self.ST.reconcile(st)
+        self.assertEqual(self.item()[0]["status"], "merged")
 
     def test_pair_conflict_leaves_a_note_and_no_mr(self):
         self.pair_policy(prod_body="class A { int prodOnly; }\n")

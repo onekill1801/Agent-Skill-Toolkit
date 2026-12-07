@@ -89,6 +89,7 @@ textarea { width: 100%; min-height: 60px; }
   <label class="meta">Hiện <select id="status"><option value="open">đang mở</option><option value="all">tất cả</option></select></label>
   <span class="spacer"></span>
   <span class="meta" id="writer"></span>
+  <span class="meta" id="runner"></span>
   <button id="sw" title="công tắc steward (§8.7): TẮT = không nhận việc [Làm] mới, bước đang chạy dừng ở bước kế"></button>
   <span class="meta" id="mode"></span>
   <button id="refresh">↻</button>
@@ -171,6 +172,18 @@ function render() {
   $("sw").disabled = !editKey;
   const w = d.writer || {};
   $("writer").innerHTML = d.exists ? (w.is_writer ? `máy ghi: <b>máy này</b> (epoch ${w.epoch})` : `<span style="color:var(--warn)">máy này KHÔNG ghi (ghi: ${esc(w.machine_id)}) — thay đổi vào outbox</span>`) : "";
+  const rn = d.runner || {};
+  if (!rn.exists) $("runner").innerHTML = "";
+  else if (rn.error) $("runner").innerHTML = `<span style="color:var(--bad)">ô runner lỗi: ${esc(rn.error)}</span>`;
+  else {
+    const des = rn.desired || {}, me = rn.this || {};
+    const others = (rn.machines || []).filter((m) => m !== rn.runner);
+    const lag = des.machine && des.machine !== rn.runner ? ` <span style="color:var(--warn)">(${esc(des.why)} → ${esc(des.machine)})</span>` : "";
+    const moving = rn.phase === "draining" ? ` <span style="color:var(--warn)">đang chuyển ${esc((rn.handoff || {}).from)}→${esc((rn.handoff || {}).to)}</span>` : "";
+    const btns = others.map((m) => `<button data-machine="${esc(m)}" ${editKey ? "" : "disabled"} title="chuyển tới mốc lịch kế tiếp (${esc(rn.schedule)})">→ ${esc(m)}</button>`).join(" ");
+    const warn = me.runner ? "" : ` <span style="color:var(--warn)" title="[Làm] / quyết định ở máy này không có hiệu lực">máy này (${esc(me.alias || "?")}) không chạy — bấm [Làm] trên ${esc(rn.runner)}</span>`;
+    $("runner").innerHTML = `máy chạy: <b>${esc(rn.runner)}</b>${lag}${moving} ${btns}${warn}`;
+  }
   const sel = $("project"), cur = sel.value;
   sel.innerHTML = `<option value="">(tất cả)</option>` + (d.projects || []).map((p) => `<option ${p === cur ? "selected" : ""}>${esc(p)}</option>`).join("");
   const items = d.items || [];
@@ -316,6 +329,9 @@ document.addEventListener("click", async (e) => {
   if (t.id === "sw") { const on = !!(state.runs || {}).off;
     if (!on && !confirm("TẮT steward? Không nhận việc [Làm] mới; task đang chạy dừng ở bước kế tiếp.")) return;
     return act({ action: "switch", on }); }
+  const mc = t.closest("[data-machine]");
+  if (mc) { if (!confirm(`Chuyển máy chạy sang ${mc.dataset.machine}? (tới mốc lịch kế tiếp; việc steward đang dở chạy xong trước)`)) return;
+    return act({ action: "machine", machine: mc.dataset.machine }); }
   const w = t.closest("[data-work]");
   if (w) { e.stopPropagation(); return act({ action: "work", id: w.dataset.work, updated: Number(w.dataset.upd) }); }
   const ans = t.closest("[data-answer]");
