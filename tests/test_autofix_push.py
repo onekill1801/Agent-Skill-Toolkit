@@ -223,6 +223,21 @@ class Finish(unittest.TestCase):
             self.assertEqual(A.finish(job, {"do": "passed"}), {"notified": "already"})
             self.assertEqual(len(sent), 2)
 
+    def test_notify_target_survives_a_new_head(self):
+        # after the bot's push the job's requests are only [{source: autofix}]: the ledger keeps the group
+        store = {"led": {"loop_id": "L1", "iid": 7, "rounds_used": 1, "status": "passed",
+                         "notify": {"group": "g", "by_id": "me", "by": "Me"}}}
+        job = {"project_id": 1, "iid": 7, "requests": [{"source": "autofix", "at": 2}]}
+        groups = []
+        with mock.patch.object(A, "load_ledger", lambda p, i: dict(store["led"])), \
+                mock.patch.object(A, "save_ledger", lambda p, i, x: store.update(led=x)), \
+                mock.patch.object(A, "ledger_lock", lambda p, i: mock.MagicMock()), \
+                mock.patch.object(A, "my_fchat_id", lambda: "me"), \
+                mock.patch.object(R, "post_note", lambda *a: {"note_id": 1}), \
+                mock.patch("review_post._send_one", lambda r, t: groups.append(r["group"]) or ("sent", "")):
+            A.finish(job, {"do": "passed"})
+        self.assertEqual(groups, ["g"])
+
 
 if __name__ == "__main__":
     unittest.main()

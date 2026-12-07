@@ -378,6 +378,11 @@ def tick(store=None) -> dict:
             pending = job.get("status") in ("queued", "running", "stale")
             new, action = decide(led, job, mr, req, open_task, max_n=max_rounds(), review_pending=pending,
                                  retry_s=rc.cfg_int("MR_AUTOFIX_REVIEW_RETRY_SEC", 600))
+            r = my_request(job, fid)
+            if r and new.get("status") == "running":
+                # the job's requests are replaced when the head moves (the bot's own push included): keep
+                # WHERE to tell me in the ledger
+                new["notify"] = {k: r.get(k) for k in ("group", "group_type", "by", "by_id", "at")}
             if action["do"] in ("none", "wait_task", "wait_review"):
                 continue
             save_ledger(pid, iid, new)
@@ -454,7 +459,7 @@ def finish(job: dict, action: dict) -> dict:
         out["note"] = autofix_round.post_note(pid, iid, note, end_marker(iid, led.get("loop_id")))
     except Exception as e:  # noqa: BLE001
         out["note_error"] = f"{type(e).__name__}: {e}"[:300]
-    r = my_request(job, my_fchat_id())
+    r = led.get("notify") or my_request(job, my_fchat_id())
     if r and (rc.config.get("MR_AUTOFIX_NOTIFY") or "on").lower() not in ("off", "0", "false", "no"):
         try:
             import review_post
