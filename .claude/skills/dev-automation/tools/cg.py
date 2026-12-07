@@ -429,13 +429,35 @@ def build_graph(worktree: str, out_db: str, timeout: int = 3600) -> dict:
     return {"commit": commit, "db": out_db, "files": len(code), "seconds": round(time.time() - t0, 1)}
 
 
+JVM_EXT = (".java", ".kt", ".scala", ".groovy")
+# a JVM file under the test tree is a RUNNABLE test only if it declares cases; a factory / fixture / abstract
+# base (etask TestTaskSchedulingUseCaseFactory, 07/12/2026 !2084) runs nothing when named in -Dtest — it is
+# a support file: walk THROUGH it to the tests that use it, never select it
+_JVM_CASE_RX = re.compile(r"@(?:org\.junit\.(?:jupiter\.api\.|jupiter\.params\.)?)?"
+                          r"(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b"
+                          r"|\bextends\s+(?:junit\.framework\.)?TestCase\b|\bextends\s+\w*Specification\b")
+_ABSTRACT_RX = re.compile(r"^\s*(?:public\s+|protected\s+)?abstract\s+class\s", re.M)
+
+
+def runnable_test(worktree: str, f: str) -> bool:
+    """A test-tree file a test runner would execute (non-JVM: by name, as before)."""
+    if not f.lower().endswith(JVM_EXT):
+        return True
+    try:
+        with open(os.path.join(worktree, f), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    return bool(_JVM_CASE_RX.search(text)) and not _ABSTRACT_RX.search(text)
+
+
 def select_tests(worktree: str, graph_db: str, graph_commit: str, head: str, depth: int = 2, cap: int = 300,
                  also_since: str = "") -> dict:
     """Tests that depend on what changed in graph_commit..head, read from a FULL graph of graph_commit
     (build_graph). Everything changed since the graph's commit counts as changed, so an older complete graph
     gives a superset (never fewer tests); deleted files are still nodes there, so their dependents are found.
     Any edge kind (calls / references / instantiates / imports — `codegraph affected` 0.9.x follows imports
-    only), up to `depth` hops through production files.
+    only), up to `depth` hops through production and test-support files (runnable_test).
 
     {"files": [...], "tests": [...], "hops": n} — or raises SelectorError: no graph, worktree not at head, a git
     or sqlite error, or more than `cap` tests (never silently cut).
@@ -450,14 +472,22 @@ def select_tests(worktree: str, graph_db: str, graph_commit: str, head: str, dep
         # net graph_commit..head diff, yet it changed code that tests depend on
         files |= set(changed_files(worktree, also_since, head)) | set(deleted_files(worktree, also_since, head))
     files = sorted(files)
-    is_test = lambda f: bool(TEST_RX.search(f)) and f.lower().endswith(CODE_EXT)   # noqa: E731
+    in_tests = lambda f: bool(TEST_RX.search(f)) and f.lower().endswith(CODE_EXT)   # noqa: E731
+    run = {}
+
+    def is_test(f):
+        if f not in run:
+            run[f] = in_tests(f) and os.path.isfile(os.path.join(worktree, f)) and runnable_test(worktree, f)
+        return run[f]
+
+    walk = lambda f: not TEST_RX.search(f) or (in_tests(f) and not is_test(f))   # noqa: E731 — prod or support
     # a file added after the graph has no node: whoever uses it was changed too (it did not exist before),
     # and those changed files are in `files` — their dependents are found through the graph
     try:
         con = sqlite3.connect(f"file:{graph_db}?mode=ro", uri=True, timeout=10)
         try:
-            tests = {f for f in files if is_test(f) and os.path.isfile(os.path.join(worktree, f))}
-            seen, frontier, hops = set(files), [f for f in files if not TEST_RX.search(f)], 0
+            tests = {f for f in files if is_test(f)}
+            seen, frontier, hops = set(files), [f for f in files if walk(f)], 0
             while frontier and hops < depth:
                 hops += 1
                 nxt = set()
@@ -469,8 +499,8 @@ def select_tests(worktree: str, graph_db: str, graph_commit: str, head: str, dep
                     nxt.update(r[0] for r in con.execute(q, chunk) if r[0])
                 nxt -= seen
                 seen |= nxt
-                tests |= {f for f in nxt if is_test(f) and os.path.isfile(os.path.join(worktree, f))}
-                frontier = sorted(f for f in nxt if not TEST_RX.search(f))
+                tests |= {f for f in nxt if is_test(f)}
+                frontier = sorted(f for f in nxt if walk(f))
                 if len(tests) > cap:
                     raise SelectorError(f"more than {cap} tests depend on the change (not cut silently)")
         finally:

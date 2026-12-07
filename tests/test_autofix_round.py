@@ -38,9 +38,9 @@ class Repo(unittest.TestCase):
         git(self.d, "config", "user.name", "t")
         write(self.d, "src/main/java/a/Svc.java", "class Svc { int f() { return 1; } }\n")
         write(self.d, "src/main/java/a/Ctl.java", "class Ctl { Svc s; }\n")
-        write(self.d, "src/test/java/a/SvcTest.java", "class SvcTest {}\n")
-        write(self.d, "src/test/java/a/CtlTest.java", "class CtlTest {}\n")
-        write(self.d, "src/test/java/a/OtherTest.java", "class OtherTest {}\n")
+        write(self.d, "src/test/java/a/SvcTest.java", "class SvcTest { @Test void t() {} }\n")
+        write(self.d, "src/test/java/a/CtlTest.java", "class CtlTest { @Test void t() {} }\n")
+        write(self.d, "src/test/java/a/OtherTest.java", "class OtherTest { @Test void t() {} }\n")
         git(self.d, "add", "-A")
         git(self.d, "commit", "-qm", "base")
         self.base = git(self.d, "rev-parse", "HEAD")
@@ -138,6 +138,19 @@ class SelectorTest(Repo):
         head = self.commit(SVC, "class Svc {}\n")
         with self.assertRaises(cg.SelectorError):
             cg.select_tests(self.d, db, self.base, head, cap=2)
+
+    def test_test_support_file_is_walked_through_not_selected(self):
+        # etask!2084: TestTaskSchedulingUseCaseFactory (src/test, no @Test) was selected and "did not run";
+        # the real tests behind it were never reached
+        fac = "src/test/java/a/TestSvcFactory.java"
+        base_t = "src/test/java/a/BaseSvcTest.java"
+        self.commit(fac, "final class TestSvcFactory { static Svc create() { return new Svc(); } }\n", "factory")
+        self.commit(base_t, "public abstract class BaseSvcTest { @Test void t() {} }\n", "abstract base")
+        self.base = git(self.d, "rev-parse", "HEAD")
+        db = self.graph(edges=[(fac, SVC), (base_t, SVC), (CTL_T, fac), ("src/test/java/a/OtherTest.java", base_t)])
+        head = self.commit(SVC, "class Svc { int f() { return 2; } }\n")
+        out = cg.select_tests(self.d, db, self.base, head)
+        self.assertEqual(out["tests"], [CTL_T, "src/test/java/a/OtherTest.java"])
 
     def test_no_graph_is_an_error(self):
         head = self.commit(SVC, "class Svc {}\n")
