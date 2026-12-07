@@ -442,7 +442,8 @@ def step_work(ctx) -> dict:
                                                    items=json.dumps(data, ensure_ascii=False, indent=1)))
     report = read_report(report_path, ids)
     fixed = [i for i in ids if report[i]["status"] == "fixed"]
-    if not _commit(clone, f"fix(review r{n}): {len(fixed)}/{len(ids)} review findings"):
+    pre = commit_prefix(reg)
+    if not _commit(clone, f"{pre}fix(review r{n}): {len(fixed)}/{len(ids)} review findings"):
         raise E.NeedsHuman(f"the fixer changed nothing ({len(fixed)} marked fixed)")
     red = 0
     while True:
@@ -458,7 +459,7 @@ def step_work(ctx) -> dict:
         if red > MAX_RED_FIXES:
             raise E.NeedsHuman(f"still red after {MAX_RED_FIXES} fix attempts: {res['summary'][-600:]}")
         _agent_turn(ctx, clone, env, RED_PROMPT.format(clone=clone, report=report_path, summary=res["summary"]))
-        if not _commit(clone, f"fix(review r{n}): make build/tests pass ({red})"):
+        if not _commit(clone, f"{pre}fix(review r{n}): make build/tests pass ({red})"):
             raise E.NeedsHuman(f"red and the fixer changed nothing: {res['summary'][-600:]}")
     if guard(clone, base, sha):                   # S is exactly the verified commit
         raise E.NeedsHuman("guard failed on the verified commit")
@@ -466,10 +467,192 @@ def step_work(ctx) -> dict:
     return {"sha": sha, "clone": clone, "report": report, "fixed": len(fixed), "total": len(ids),
             "selected": {"files": len(sel["files"]), "tests": sel["tests"], "hops": sel["hops"],
                          "graph_commit": graph["commit"]},
-            "verify": {"ran": res["ran"], "tests": res.get("tests") or []}, "red_fixes": red, "commits": commits}
+            "verify": {"ran": res["ran"], "tests": res.get("tests") or [], "executed": res.get("executed")},
+            "red_fixes": red, "commits": commits}
 
 
-STEPS = [("inputs", step_inputs), ("check", step_check), ("work", step_work)]
+def commit_prefix(reg: dict) -> str:
+    """Commit-message prefix the project requires (work/projects.json `autofix.commit_prefix`, e.g. UPDATE_)."""
+    return str((reg.get("autofix") or {}).get("commit_prefix") or "")
+
+
+# ----------------------------------------------------------------------------- step 4: push (§5.7)
+
+def _ended(ctx) -> str:
+    for k in ("check", "work", "push"):
+        why = (ctx.outputs.get(k) or {}).get("ended")
+        if why:
+            return why
+    return ""
+
+
+def push_problem(stderr: str) -> str:
+    """'moved' when the server refused because the branch is no longer at reviewed_head (lease / non-ff),
+    else '' (anything else is ambiguous: look at the remote). Pure."""
+    s = (stderr or "").lower()
+    if "stale info" in s or "non-fast-forward" in s or "fetch first" in s:
+        return "moved"
+    return ""
+
+
+def _remote_head(repo, env: dict, url: str, branch: str) -> str:
+    p = subprocess.run(["git", "-C", repo, "ls-remote", url, f"refs/heads/{branch}"], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", env=env, timeout=120, stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        raise E.NeedsHuman(f"cannot read the remote branch after an unclear push: {(p.stderr or '').strip()[-300:]}")
+    return (p.stdout.split() or [""])[0]
+
+
+def _reserve_push(d: dict, sha: str) -> str:
+    """Ledger: rounds[n].pushed_sha = waiting_head = S BEFORE pushing (tick then never mistakes the bot's own
+    push for a human one). '' = fine, else why the loop is no longer ours to push for."""
+    pid, iid = d["project_id"], d["iid"]
+    with autofix.ledger_lock(pid, iid):
+        led = autofix.load_ledger(pid, iid)
+        if led.get("loop_id") != d.get("loop_id") or led.get("status") != "running":
+            return f"loop {d.get('loop_id')} is not running (ledger: {led.get('loop_id')} {led.get('status')})"
+        rounds = led.get("rounds") or []
+        r = next((x for x in rounds if x.get("n") == d.get("n")), None)
+        if r is None:
+            return f"round {d.get('n')} is not in the ledger"
+        r["pushed_sha"] = sha
+        led["waiting_head"] = sha
+        autofix.save_ledger(pid, iid, led)
+    return ""
+
+
+def step_push(ctx) -> dict:
+    if _ended(ctx):
+        return {"ended": _ended(ctx)}
+    d, w = ctx.data, ctx.outputs["work"]
+    if d.get("try"):
+        return {"skipped": "try: no push"}
+    import review_ws
+    sha, base, src = w["sha"], d["reviewed_head"], ctx.outputs["check"]["source_branch"]
+    pid = d["project_id"]
+    mr = rc.gitlab_mr(pid, d["iid"])
+    live = autofix.mr_head(mr)
+    if live == sha:                                   # resumed after a push that went through
+        return {"pushed": sha, "already": True, "branch": src}
+    why = _reserve_push(d, sha)
+    if why:
+        return {"ended": why}
+    res = live_check(d)                               # right before the push: still mine, still at base
+    if res.get("ended"):
+        return {"ended": res["ended"]}
+    repo = review_ws.open_repo(str(pid))
+    pin = f"refs/autofix/push-{d.get('loop_id')}-{d.get('n')}"
+    clone = w["clone"]
+    try:
+        # from the main repo (its config, not the clone's: the fixer could have edited the clone's .git)
+        repo.git("fetch", "--quiet", "--no-tags", pathlib.Path(clone).resolve().as_uri(), f"+refs/heads/autofix:{pin}")
+        got = repo.git("rev-parse", pin).strip()
+        if got != sha:
+            raise E.NeedsHuman(f"the clone's branch is at {got[:10]}, not the verified {sha[:10]}")
+        bad = guard(repo.path, base, sha)
+        if bad:
+            raise E.NeedsHuman("guard (main repo): " + "; ".join(bad[:8]))
+        url = rc.gitlab_project_info(pid)["http_url_to_repo"]
+        env = review_ws._auth_env(True)
+        p = subprocess.run(["git", "-C", repo.path, "push", "--porcelain", "--no-verify",
+                            f"--force-with-lease=refs/heads/{src}:{base}", url, f"{sha}:refs/heads/{src}"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                           timeout=600, stdin=subprocess.DEVNULL)
+        out = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
+        if p.returncode == 0:
+            return {"pushed": sha, "branch": src}
+        if push_problem(out) == "moved":
+            return {"ended": f"push refused: {src} moved since {base[:8]} — the new head is reviewed instead"}
+        remote = _remote_head(repo.path, env, url, src)
+        if remote == sha:
+            return {"pushed": sha, "branch": src, "unclear": out[-300:]}
+        raise E.NeedsHuman(f"push failed (remote at {remote[:10] or '?'}): {out[-500:]}")
+    finally:
+        repo.git("update-ref", "-d", pin, check=False)
+
+
+# ----------------------------------------------------------------------------- step 5: MR comment (§5.8)
+
+def round_marker(d: dict) -> str:
+    return f"<!-- ai-autofix:{d['iid']}:{d.get('loop_id')}:{d.get('n')} -->"
+
+
+def _cell(t) -> str:
+    return " ".join(str(t or "").split()).replace("|", "\\|")[:300]
+
+
+def round_note(d: dict, items: list, w: dict, web_url: str) -> str:
+    """The "🔧 Vòng n" note: finding -> fixed / not_fixed / disputed + reason, commits, verify. Pure."""
+    icon = {"fixed": "✅ đã sửa", "not_fixed": "⏸️ chưa sửa", "disputed": "❓ không đồng ý"}
+    rep = w.get("report") or {}
+    rows = ["| # | Mức | Vấn đề | Kết quả | Lý do |", "|---|---|---|---|---|"]
+    for it in items:
+        r = rep.get(it["id"]) or {}
+        rows.append(f"| {it['id']} | {it.get('severity')} | {_cell(it.get('title'))} | "
+                    f"{icon.get(r.get('status'), r.get('status') or '?')} | {_cell(r.get('reason'))} |")
+    commits = []
+    for ln in w.get("commits") or []:
+        c, _, subj = ln.partition(" ")
+        commits.append(f"- [`{c[:8]}`]({web_url.rstrip('/')}/diffs?commit_id={c}) {_cell(subj)}" if web_url
+                       else f"- `{c[:8]}` {_cell(subj)}")
+    v = w.get("verify") or {}
+    tests = v.get("tests") or []
+    vline = "; ".join(f"`{x.get('cmd', '')[:160]}` → exit {x.get('exit')}" for x in v.get("ran") or [])
+    tline = (f"{len(tests)} lớp test liên quan (CodeGraph), {v.get('executed')} ca chạy"
+             if tests else "CodeGraph không chọn test nào → chỉ build")
+    return "\n".join([
+        f"### 🔧 Autofix vòng {d.get('n')} — {w.get('fixed')}/{w.get('total')} mục đã sửa",
+        "", f"Review ở `{d['reviewed_head'][:8]}` → commit `{w['sha'][:8]}` (đã push, review lại tự động).", "",
+        *rows, "", "**Commit**", *commits, "",
+        f"**Kiểm trước push** (cây sạch ở `{w['sha'][:8]}`): {vline or '-'} · {tline}"
+        + (f" · sửa đỏ {w.get('red_fixes')} lượt" if w.get("red_fixes") else ""),
+        "", round_marker(d)])
+
+
+def find_note(pid, iid, marker: str):
+    from review_rules import all_pages
+    with rc.gitlab_project(pid) as gl:
+        for n in all_pages(gl, f"/merge_requests/{int(iid)}/notes", "notes"):
+            if marker in (n.get("body") or ""):
+                return n
+    return None
+
+
+def post_note(pid, iid, body: str, marker: str) -> dict:
+    """Post once per marker (look first). Returns {"note_id", "already"}."""
+    n = find_note(pid, iid, marker)
+    if n:
+        return {"note_id": n.get("id"), "already": True}
+    with rc.gitlab_project(pid) as gl:
+        res = rc.gl_check(gl.add_mr_comment(int(iid), body), "MR comment")
+    return {"note_id": res.get("id"), "already": False}
+
+
+def step_comment(ctx) -> dict:
+    if _ended(ctx) or (ctx.outputs.get("push") or {}).get("skipped"):
+        return {"skipped": _ended(ctx) or "no push"}
+    d, w = ctx.data, ctx.outputs["work"]
+    mr = rc.gitlab_mr(d["project_id"], d["iid"])
+    body = round_note(d, ctx.outputs["inputs"]["items"], w, mr.get("web_url") or "")
+    return post_note(d["project_id"], d["iid"], body, round_marker(d))
+
+
+# ----------------------------------------------------------------------------- step 6: re-review (§5.9)
+
+def step_enqueue(ctx) -> dict:
+    if _ended(ctx) or (ctx.outputs.get("push") or {}).get("skipped"):
+        return {"skipped": _ended(ctx) or "no push"}
+    import review_flow
+    d = ctx.data
+    try:
+        res = review_flow.enqueue(d["project_id"], d["iid"], source="autofix", requester="autofix")
+    except (ValueError, RuntimeError, PermissionError) as e:   # tick asks again (§4 step 5)
+        return {"enqueue_error": str(e)[:300]}
+    return {"review_task": res.get("task_id"), "same_head": bool(res.get("same_head"))}
+
+
+STEPS = [("inputs", step_inputs), ("check", step_check), ("work", step_work), ("push", step_push),
+         ("comment", step_comment), ("enqueue", step_enqueue)]
 REGISTRY = {KIND: STEPS}
 
 

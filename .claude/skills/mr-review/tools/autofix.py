@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """MR autofix loop — review → fix → review again, until no blocker/major (max 3 fix rounds).
-Spec: docs/design/mr-autofix-loop.md (v4). Increment 1: ledger + tick (decisions). Increment 2: the round task (autofix_round.py), no push yet.
+Spec: docs/design/mr-autofix-loop.md (v4). Increment 1: ledger + tick (decisions). Increment 2: the round task
+(autofix_round.py). Increment 3: push + "🔧 Vòng n" note + re-review; end of loop -> MR note + FChat (✅ ⛔ ⚠️).
+tick() runs as a Coordinator hook on every cycle (coordinator.load_registry).
 
     python autofix.py tick [--json]            # one pass: decide per MR (MR_AUTOFIX=shadow only logs)
     python autofix.py status [<project> <iid>] # ledgers
@@ -365,8 +367,8 @@ def tick(store=None) -> dict:
                     led.update(status="needs_human", closed_at=rc.now(),
                                reason=f"round {led['rounds'][-1].get('n')}: {(t.get('error') or 'blocked')[:300]}")
                     save_ledger(pid, iid, led)
-                    out.append({"job": job.get("id"), "loop": led.get("loop_id"), "do": "needs_human",
-                                "why": led["reason"]})
+                    rec = {"job": job.get("id"), "loop": led.get("loop_id"), "do": "needs_human", "why": led["reason"]}
+                    out.append(rec)
                     continue
                 if not t and m == "on" and mr_head(mr) == led["rounds"][-1].get("reviewed_head"):
                     # round reserved, task never created (crash between the two writes): create it now
@@ -385,8 +387,86 @@ def tick(store=None) -> dict:
                 _log_shadow(rec)
             else:
                 rec.update(execute(store, new, job, action))
-            # increment 3: passed / stopped / needs_human -> MR comment + FChat
+    if m == "on":                       # outside every ledger lock: finish() takes it again
+        jobs = {j.get("id"): j for j in rc.all_jobs()}
+        for rec in out:
+            if rec.get("do") in END_ACTIONS and rec.get("job") in jobs:
+                rec.update(finish(jobs[rec["job"]], rec))
     return {"mode": m, "actions": out}
+
+
+# ----------------------------------------------------------------------------- end of a loop: MR note + FChat (§6)
+
+END_ACTIONS = ("passed", "stopped", "needs_human")
+
+
+def end_marker(iid, loop_id) -> str:
+    return f"<!-- ai-autofix:{iid}:{loop_id}:end -->"
+
+
+def end_text(led: dict, action: dict, web_url: str = "") -> tuple:
+    """(MR note, FChat text) for the end of a loop, or (None, None) when nothing is worth saying (a loop that
+    passed without any fix round: the review notice already told everything). Pure."""
+    do, used = action.get("do"), int(led.get("rounds_used") or 0)
+    ref = f"{led.get('title') or ''}".strip()
+    mr = f"!{led.get('iid')}"
+    if do == "passed":
+        if used < 1:
+            return None, None
+        head = str(action.get("head") or led.get("waiting_head") or "")[:8]
+        note = f"### ✅ Autofix xong sau {used} vòng\n\nReview ở `{head}` không còn blocker/major."
+        chat = f"✅ Autofix {mr} xong sau {used} vòng: hết blocker/major. {web_url}"
+    elif do == "stopped":
+        rows = [f"- **{it.get('severity')}** {it.get('id')} `{it.get('file')}:{it.get('line')}` "
+                f"{' '.join(str(it.get('title') or '').split())[:200]}" for it in action.get("open") or []]
+        note = "\n".join([f"### ⛔ Autofix dừng sau {used} vòng — còn blocker/major", "", *rows, "",
+                          "Cần người xử lý tiếp (nhắn review lại sau khi sửa để mở vòng mới)."])
+        chat = f"⛔ Autofix {mr} dừng sau {used} vòng, còn {len(rows)} blocker/major — cần bạn xem. {web_url}"
+    else:
+        why = " ".join(str(action.get("why") or led.get("reason") or "").split())[:500]
+        note = f"### ⚠️ Autofix dừng — cần người xem\n\nLý do: {why}\n\nĐã dùng {used} vòng sửa."
+        chat = f"⚠️ Autofix {mr} dừng, cần bạn xem: {why[:200]} {web_url}"
+    if ref:
+        chat = chat.replace(mr, f"{mr} ({ref[:80]})", 1)
+    return note + "\n\n" + end_marker(led.get("iid"), led.get("loop_id")), chat
+
+
+def my_request(job: dict, fchat_id: str) -> dict:
+    """My latest FChat request on the job (group + me): where the loop's notices go."""
+    rs = [r for r in job.get("requests") or [] if isinstance(r, dict) and r.get("source") == "fchat"
+          and str(r.get("by_id") or "") == fchat_id and r.get("group")]
+    return max(rs, key=lambda r: int(r.get("at") or 0)) if rs else {}
+
+
+def finish(job: dict, action: dict) -> dict:
+    """MR note + FChat for a loop that just closed. Best effort: a failure is logged in the ledger, the loop
+    stays closed (a duplicate notice is acceptable, a lost one is only a missing message)."""
+    pid, iid = job.get("project_id"), job.get("iid")
+    led = load_ledger(pid, iid)
+    if led.get("notified"):
+        return {"notified": "already"}
+    note, chat = end_text(led, action, job.get("web_url") or "")
+    if note is None:
+        return {"notified": "nothing to say"}
+    out = {}
+    try:
+        import autofix_round
+        out["note"] = autofix_round.post_note(pid, iid, note, end_marker(iid, led.get("loop_id")))
+    except Exception as e:  # noqa: BLE001
+        out["note_error"] = f"{type(e).__name__}: {e}"[:300]
+    r = my_request(job, my_fchat_id())
+    if r and (rc.config.get("MR_AUTOFIX_NOTIFY") or "on").lower() not in ("off", "0", "false", "no"):
+        try:
+            import review_post
+            state, err = review_post._send_one(r, chat)
+            out["fchat"] = state if not err else f"{state}: {err}"
+        except Exception as e:  # noqa: BLE001
+            out["fchat"] = f"error: {type(e).__name__}: {e}"[:300]
+    with ledger_lock(pid, iid):
+        cur = load_ledger(pid, iid)
+        if cur.get("loop_id") == led.get("loop_id"):
+            save_ledger(pid, iid, {**cur, "notified": {"at": rc.now(), **out}})
+    return {"notified": out}
 
 
 def main(argv=None) -> int:
@@ -399,8 +479,6 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "tick":
-            if mode() == "on":
-                raise RuntimeError("MR_AUTOFIX=on is not available yet (increment 1: use shadow)")
             out = tick()
         else:
             root = os.path.join(rc.reviews_dir())

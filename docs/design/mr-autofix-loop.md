@@ -144,7 +144,7 @@ sống, trần 3; enqueue throttle. Rủi ro còn lại đã chấp nhận: agen
 
 1. ledger + tick (chỉ đọc + log, `MR_AUTOFIX=shadow` không add task) + test đơn vị.
 2. task mr_autofix tới verify + guard, **không push** (shadow): chạy thật trên 1 MR của tôi.
-3. push + comment + enqueue + FChat (`on`); thử 1 MR thật tới hết vòng.
+3. push + comment + enqueue + FChat (`on`); thử 1 MR thật tới hết vòng. Hiện thực 07/12: push từ repo chính (fetch nhánh `autofix` của clone, không dùng config/hook của clone), tới URL project bằng token toolkit, `--no-verify`; tiền tố commit theo `work/projects.json` `autofix.commit_prefix`; FChat theo nhóm của yêu cầu FChat mới nhất của tôi.
 
 ## 9. Làm sau
 
