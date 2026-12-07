@@ -681,6 +681,131 @@ def backup(path: str = "", keep: int = 14, force: bool = False) -> dict:
     return {"backup": dst, "made": made, "kept": min(len(olds), keep)}
 
 
+# ---------- moving the ledger between machines (S4 runner handoff, workflows/steward/runner.py) ----------
+def snapshot(path: str = "") -> tuple:
+    """(bytes, sha256) of a consistent copy (online backup API + integrity check)."""
+    import hashlib
+    import tempfile
+    src = path or ledger_path()
+    fd, tmp = tempfile.mkstemp(suffix=".db", dir=os.path.dirname(os.path.abspath(src)))
+    os.close(fd)
+    try:
+        a = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
+        b = sqlite3.connect(tmp)
+        try:
+            a.backup(b)
+            ok = b.execute("pragma integrity_check").fetchone()[0]
+        finally:
+            b.close()
+            a.close()
+        if ok != "ok":
+            raise LedgerError(f"snapshot failed the integrity check: {ok}")
+        with open(tmp, "rb") as f:
+            data = f.read()
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def install(data: bytes, sha: str, path: str = "", writer: str = "", epoch: int = None) -> dict:
+    """Replace this machine's ledger content with a snapshot, IN PLACE through the backup API (other
+    processes keep a valid file; no WAL of another database is left next to it). The current content is
+    kept in backups/ first. `writer`/`epoch` given = the handoff moves the writer cell with it."""
+    import hashlib
+    import tempfile
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise LedgerError("snapshot hash mismatch — not installed")
+    dst = path or ledger_path()
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(suffix=".db", dir=os.path.dirname(os.path.abspath(dst)))
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    kept = ""
+    try:
+        src = sqlite3.connect(tmp)
+        try:
+            ok = src.execute("pragma integrity_check").fetchone()[0]
+            if ok != "ok":
+                raise LedgerError(f"snapshot failed the integrity check: {ok}")
+            if writer:
+                src.execute("insert or replace into meta(key, value) values ('writer_machine_id', ?)", (writer,))
+            if epoch is not None:
+                src.execute("insert or replace into meta(key, value) values ('epoch', ?)", (str(int(epoch)),))
+            src.commit()
+            if os.path.isfile(dst):
+                bdir = os.path.join(os.path.dirname(os.path.abspath(dst)), "backups")
+                os.makedirs(bdir, exist_ok=True)
+                kept = os.path.join(bdir, time.strftime("ledger-before-install-%Y%m%d-%H%M%S.db"))
+                a = sqlite3.connect(f"file:{dst}?mode=ro", uri=True, timeout=30)
+                b = sqlite3.connect(kept)
+                try:
+                    a.backup(b)
+                finally:
+                    b.close()
+                    a.close()
+                olds = sorted(f for f in os.listdir(bdir) if f.startswith("ledger-before-install-"))
+                for f in olds[:-20]:
+                    os.remove(os.path.join(bdir, f))
+            d = sqlite3.connect(dst, timeout=30)
+            try:
+                d.execute("pragma busy_timeout=30000")
+                src.backup(d)
+            finally:
+                d.close()
+        finally:
+            src.close()
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+    with Ledger(dst, read_only=True) as lg:
+        w = lg.writer()
+    return {"installed": dst, "backup": kept, "writer": w["machine_id"], "epoch": w["epoch"]}
+
+
+def outbox_files(since: str = "", machine: str = None) -> list:
+    """[(rel_path, text)] of the outbox op files THIS machine wrote (`machine` = another id, or "" = all),
+    rel names > since, sorted."""
+    root = outbox_dir()
+    out = []
+    if not os.path.isdir(root):
+        return out
+    machine = machine_id() if machine is None else machine
+    for sub in sorted(os.listdir(root)):
+        d = os.path.join(root, sub)
+        if not os.path.isdir(d) or (machine and sub != machine):
+            continue
+        for name in sorted(os.listdir(d)):
+            rel = f"{sub}/{name}"
+            if name.endswith(".json") and not name.startswith(".") and rel > since:
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    out.append((rel, f.read()))
+    return out
+
+
+def outbox_receive(files: list) -> int:
+    """Store another machine's outbox op files under our outbox dir (same names): import_outbox then applies
+    them without human power, idempotent by uuid."""
+    n = 0
+    root = outbox_dir()
+    for rel, text in files:
+        sub, name = rel.split("/", 1)
+        if "/" in name or ".." in rel or not name.endswith(".json"):
+            continue
+        json.loads(text)                                   # refuse garbage before it lands
+        d = os.path.join(root, sub)
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            continue
+        tmp = os.path.join(d, "." + name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, p)
+        n += 1
+    return n
+
+
 def submit(op: dict, path: str = "") -> dict:
     """Apply on the writer, otherwise queue in this machine's outbox. A human decision is refused off the
     writer (an outbox op never carries human power) instead of being queued to fail later."""

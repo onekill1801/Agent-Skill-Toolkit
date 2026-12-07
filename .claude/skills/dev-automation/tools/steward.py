@@ -513,6 +513,11 @@ def reconcile(st=None) -> dict:
     st = st or store_mod.Store()
     out = {"queued": [], "needs_human": [], "shadow": [], "off": False}
     try:
+        from agent_skill_toolkit.workflows.steward import runner as R
+        rs = R.local_state()
+        if not rs["runner"]:                        # the other machine runs (S4): a started pipeline may finish
+            out["not_runner"] = rs["why"]          # through the store's drain hold, nothing new is decided here
+            return out
         try:                                       # learning loop: human corrections -> feedback records
             from agent_skill_toolkit.workflows.steward import learn
             out["learned"] = learn.harvest().get("records", 0)

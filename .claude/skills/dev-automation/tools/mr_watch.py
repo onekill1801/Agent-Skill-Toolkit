@@ -237,8 +237,25 @@ MODE = "store"          # "store" (enqueue into the durable store) | "terminal" 
 REVIEW_FLOW = os.path.abspath(os.path.join(TOOLS_DIR, "..", "..", "mr-review", "tools", "review_flow.py"))
 
 
+def _not_runner() -> str:
+    """'' when this machine runs the toolkit now (S4 runner cell; no cell = single machine), else why not."""
+    try:
+        import runpy
+        from pathlib import Path
+        runpy.run_path(str(Path(__file__).resolve().parents[2] / "_runtime" / "bootstrap.py"))["activate"]()
+        from agent_skill_toolkit.workflows.steward import runner as R
+        st = R.local_state()
+        return "" if st["runner"] else st["why"]
+    except Exception as e:  # noqa: BLE001 — a broken cell: do not queue here (fail-safe)
+        return f"ô runner lỗi: {e}"
+
+
 def _enqueue_review(mr) -> bool:
     """MR -> review_mr task via review_flow (intake gate: source mr_watch). True = queued."""
+    why = _not_runner()
+    if why:                             # the other machine reviews: leave the MR unseen, it is queued there
+        print(f"[{_now()}]        bỏ qua (máy này không chạy: {why})")
+        return False
     try:
         p = subprocess.run([sys.executable, REVIEW_FLOW, "enqueue", "--project", str(mr["project_id"]),
                             "--iid", str(mr["iid"]), "--source", "mr_watch",

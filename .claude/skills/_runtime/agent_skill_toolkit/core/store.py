@@ -277,6 +277,32 @@ class Store:
             return deny_all
         return p if expires >= time.time() else {}
 
+    def runner_hold(self):
+        """None = no hold. Otherwise the kinds this machine may still claim ([] = nothing new): another machine
+        is the runner (workflows/steward/runner.py). Unreadable = nothing new (fail-safe)."""
+        raw = self.get_setting("runner_hold")
+        if not raw:
+            return None
+        try:
+            p = json.loads(raw)
+            kinds = p["allow_kinds"]
+            if not (isinstance(kinds, list) and all(isinstance(k, str) for k in kinds)):
+                raise ValueError("allow_kinds")
+            return kinds
+        except (ValueError, TypeError, KeyError):
+            return []
+
+    def set_runner_hold(self, allow_kinds, why: str = ""):
+        v = json.dumps({"allow_kinds": [str(k) for k in allow_kinds], "why": str(why)[:300]}, ensure_ascii=False)
+        if self.get_setting("runner_hold") != v:
+            self.set_setting("runner_hold", v, by="runner")
+
+    def clear_runner_hold(self):
+        if self.get_setting("runner_hold") is not None:
+            with self._tx():
+                self.db.execute("delete from settings where key='runner_hold'")
+                self._event(None, "runner_hold_cleared")
+
     def capacity(self) -> int:
         r = self.db.execute("select value from settings where key='max_running'").fetchone()
         try:
@@ -371,6 +397,10 @@ class Store:
             if cap and self.running_count() >= cap:
                 return {}
             pol_sql, pol_args = self._policy_sql(self.claim_policy())
+            hold = self.runner_hold()
+            if hold is not None:                 # another machine runs the toolkit: only these kinds
+                pol_sql += f" and t.kind in ({','.join('?' * len(hold))})" if hold else " and 0"
+                pol_args = [*pol_args, *hold]
             r = self.db.execute(
                 "select * from tasks t where ("
                 " t.status='queued'"

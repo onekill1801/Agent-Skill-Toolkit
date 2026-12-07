@@ -433,3 +433,26 @@ Người dùng chốt 06/12: kênh báo = **Telegram** (bot thông báo của ch
 - **Chưa làm (cần người dùng)**: [Làm] thật đầu tiên trên sổ (GitLab + review ② thật chưa chứng minh end-to-end);
   S3 tự merge (≥ 2 tuần shadow + Q4 semi-linear); Q1 danh tính bot; §8 ranh giới quyền worker; bộ thu dev/sandbox;
   đo token Codex trong thang kiểm.
+
+## 18. S4 máy chạy theo lịch — đã code (07/12)
+
+Người dùng chốt 07/12: giờ làm việc (T2–T6 08:00–18:00) chạy trên **Windows** (ubuntu-c lag khi chạy agent), còn lại
+chạy trên **ubuntu-c**; chuyển tay bất kỳ lúc nào (tới mốc lịch kế tiếp); tới giờ mà máy kia không trả lời ⇒ máy đang
+chạy **giữ nguyên + báo Telegram**, không tự giành quyền.
+
+- **Ô** `work/steward/runner.json` ở hub ubuntu-c (thay ref GitLab của §4.1: chỉ Windows SSH được vào ubuntu-c, nên
+  hub luôn bật là nơi đặt ô). Windows giữ bản sao, làm mới mỗi phút; bản sao cũ > 180 s ⇒ Windows coi như **không**
+  chạy (thà không máy nào chạy còn hơn hai máy).
+- **Mọi lần chuyển do Windows thực hiện** (`runner tick` mỗi phút, Task Scheduler), kể cả nút bấm ở hub (ghi `want`):
+  `begin` (máy cũ vào `draining`: store chỉ nhận tiếp pipeline steward đã dở) → chờ hết việc đang chạy + pipeline
+  steward mở (quá 45' ⇒ huỷ phần còn lại, item → `needs_human`) → chép sổ (backup API + sha256, ghi đè TẠI CHỖ bằng
+  backup API, bản cũ vào `backups/`) + outbox → người ghi sổ = máy mới, `epoch+1` → ô đổi máy chạy.
+- **Máy không chạy**: store giữ `runner_hold` (không nhận việc mới — mọi worker: coordinator, review, steward,
+  verify); `steward reconcile` và `mr_watch` đứng yên. Bộ thu/phát hiện/digest ở hub vẫn chạy, ghi sổ qua outbox;
+  Windows mang outbox hai chiều + bản sao sổ đọc cho hub mỗi 5 phút.
+- **Takeover** (`runner takeover`, chỉ NGƯỜI, trên hub, gõ "đã tắt"): khi Windows đã tắt hẳn mà đang giữ quyền; phần
+  sổ Windows ghi sau lần đồng bộ cuối (≤ 5') mất.
+- Hub tự huỷ một lần chuyển treo > 60' (Windows biến mất giữa chừng) và báo.
+- **Chưa kiểm trên Windows thật** (test = 2 tiến trình trên Linux, SSH thay bằng gọi tiến trình hub). Kích hoạt phía
+  Windows: lấy code mới → `runner join --hub ubuntu-c --as windows` → `runner install-timer`; rồi mới bật daemon
+  review/coordinator ở ubuntu-c (trước đó hai máy cùng review được).
