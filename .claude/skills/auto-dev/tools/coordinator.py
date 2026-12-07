@@ -56,6 +56,11 @@ def load_registry(kinds: list = None) -> tuple:
     except Exception as e:  # noqa: BLE001
         warn.append(f"review_mr unavailable: {type(e).__name__}: {e}")
     try:
+        import autofix_round                # MR autofix loop: one fix round per task (no push before increment 3)
+        reg.update(autofix_round.REGISTRY)
+    except Exception as e:  # noqa: BLE001
+        warn.append(f"mr_autofix unavailable: {type(e).__name__}: {e}")
+    try:
         import accounts                     # account heartbeat: self-throttled (ACCOUNT_HEARTBEAT_S), no model turn
         hooks.append(accounts.heartbeat)
     except Exception as e:  # noqa: BLE001

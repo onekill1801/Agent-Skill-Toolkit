@@ -252,7 +252,7 @@ blocker+major+minor; build + test liên quan (CodeGraph hỏng → dừng); ≤3
 | # | Việc | Trạng thái | Commit | Codex | Ghi chú |
 |---|---|---|---|---|---|
 | 9.0 | Thiết kế | ✅ | | r1–r3 REVISE → đơn giản hoá (luật 3 vòng) → r4 REVISE 4 điểm → r5: thiết kế chốt, 1 yêu cầu hiện thực (diff của bộ chọn test) | `temp/codex/mr-autofix/r{1..5}-out.md` |
-| 9.1 | Ledger + `tick` (quyết định thuần `decide`, shadow chỉ log) | 🟡 | (chưa commit) | r5 xem `decide` | `mr-review/tools/autofix.py`, `tests/test_autofix.py` 22 test; chỉ tính yêu cầu FChat sau lúc bật (`MR_AUTOFIX_SINCE`); xin review ≤2 lần/head, cách 10′, chờ khi review đang chạy; chạy shadow thật trên máy này OK |
-| 9.2 | Task `mr_autofix` tới verify + guard, không push (shadow) | ⬜ | | | bộ chọn test bọc `cg.py`: lỗi ≠ rỗng, kiểm exit code `git diff`, không cắt 50 |
+| 9.1 | Ledger + `tick` (quyết định thuần `decide`, shadow chỉ log) | 🟡 | `7d541d2` | r5 xem `decide` | `mr-review/tools/autofix.py`, `tests/test_autofix.py` 22 test; chỉ tính yêu cầu FChat sau lúc bật (`MR_AUTOFIX_SINCE`); xin review ≤2 lần/head, cách 10′, chờ khi review đang chạy; chạy shadow thật trên máy này OK |
+| 9.2 | Task `mr_autofix` tới verify + guard, không push (shadow) | 🔁 | (chưa commit) | r6–r8 REVISE → dừng (luật 3 vòng), r8 đã sửa | `autofix_round.py` (inputs → check → work: clone depth 1 không token, agent sửa + deny bí mật, controller commit, verify cây sạch, guard từng commit) · `cg.build_graph` (init đầy đủ một lần/loop, không sync — sync xoá cạnh đi vào) + `cg.select_tests` (G..S ∪ vòng này, 2 bước, trần 300 = lỗi) · test = FQCN + JUnit mới ≥1 chạy · chạy thật etask: clone 2 s, init 28', build 117 s, 8 test/58 case 85 s · 50 test |
 | 9.3 | push CAS + comment + enqueue + FChat (`on`) | ⬜ | | | |
 | 9.4 | Bật trên máy chạy review (Windows), thử 1 MR thật | ⬜ | | | |

@@ -198,7 +198,7 @@ The agent it starts must only write `review.json` (prompt says so; the hook deni
 | Clean old worktrees | `review_ws.py gc --days 3` |
 
 Auto-post: `REVIEW_AUTO_POST` (`off|shadow|auto`, default `shadow`) · `REVIEW_AUTO_POST_PROJECTS`
-(registry names / paths / ids; empty = none) · `REVIEW_AUTO_POST_SOURCES` (`manual,mr_watch,fchat`) ·
+(registry names / paths / ids; empty = none) · `REVIEW_AUTO_POST_SOURCES` (`manual,mr_watch,fchat,autofix`) ·
 `REVIEW_AUTO_POST_DAILY_MAX` (30) · `REVIEW_AUTO_POST_MAX_CHARS` (6000) · `REVIEW_AUTO_POST_MAX_INLINE` (15).
 Check a job: `python3 $T/review_rules.py check <job_id>`.
 

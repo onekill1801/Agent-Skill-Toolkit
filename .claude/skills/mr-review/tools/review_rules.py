@@ -10,7 +10,7 @@ Config (.env / environment):
   REVIEW_AUTO_POST           off | shadow | auto   (default shadow: evaluate + report, still ask a human)
   REVIEW_AUTO_POST_PROJECTS  comma list of registry names / project paths / ids allowed to auto-post
                              ("*" = every project, empty = none)
-  REVIEW_AUTO_POST_SOURCES   comma list of request sources (default manual,mr_watch,fchat)
+  REVIEW_AUTO_POST_SOURCES   comma list of request sources (default manual,mr_watch,fchat,autofix)
   REVIEW_AUTO_POST_DAILY_MAX posts per day across all MRs (default 30)
   REVIEW_AUTO_POST_MAX_CHARS rendered note limit (default 6000)
   REVIEW_AUTO_POST_MAX_INLINE inline comments limit (default 15)
@@ -195,7 +195,7 @@ def evaluate(job: dict, note: str, inline_bodies: list, review=None) -> dict:
     allowed = set(_csv("REVIEW_AUTO_POST_PROJECTS"))
     if "*" not in allowed and not allowed & _project_keys(job):       # "*" = every project
         reasons.append("project not in REVIEW_AUTO_POST_PROJECTS")
-    sources = set(_csv("REVIEW_AUTO_POST_SOURCES", "manual,mr_watch,fchat"))
+    sources = set(_csv("REVIEW_AUTO_POST_SOURCES", "manual,mr_watch,fchat,autofix"))
     req_sources = {(r.get("source") or "manual").lower() for r in job.get("requests", [])} or {"manual"}
     if not req_sources <= sources:
         reasons.append(f"request source not allowed: {sorted(req_sources - sources)}")

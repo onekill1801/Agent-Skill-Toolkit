@@ -25,6 +25,7 @@ SOURCES = {
     "mr_watch":    {"trust": "medium", "kinds": {"review_mr"}},
     "atask_watch": {"trust": "medium", "kinds": {"atask_intake"}},
     "schedule":    {"trust": "high",   "kinds": {"proposal"}},    # weekly scan: proposals only
+    "autofix":     {"trust": "high",   "kinds": {"review_mr", "mr_autofix"}},   # MR autofix loop (mr-review/autofix.py)
 }
 
 

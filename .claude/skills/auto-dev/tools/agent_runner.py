@@ -115,6 +115,26 @@ def _read_only_argv(backend: str, argv: list) -> list:
     raise AgentRunError(f"backend {backend!r} has no enforceable read-only mode", {"retry_other_backend": True})
 
 
+DENY_ENV = "TOOLKIT_AGENT_DENY_PATHS"     # os.pathsep list of absolute paths the agent must not read/edit
+
+
+def _deny_argv(backend: str, argv: list) -> list:
+    """Paths a workflow forbids (its step sets DENY_ENV, e.g. ~/.ssh for the MR autofix agent): claude gets
+    permission deny rules (they hold under --dangerously-skip-permissions); a backend that cannot enforce
+    them is refused, so run_role moves on. Best effort — Bash can still read: an OS sandbox is the real fix."""
+    paths = [p for p in (os.environ.get(DENY_ENV) or "").split(os.pathsep) if p.strip()]
+    if not paths:
+        return argv
+    if backend != "claude":
+        raise AgentRunError(f"backend {backend!r} cannot enforce denied paths", {"retry_other_backend": True})
+    rules = []
+    for p in paths:
+        p = os.path.abspath(os.path.expanduser(p)).replace("\\", "/")
+        pat = "//" + p.lstrip("/") + ("/**" if os.path.isdir(p) else "")
+        rules += [f"{tool}({pat})" for tool in ("Read", "Edit", "Write")]
+    return argv + ["--disallowedTools", ",".join(rules)]
+
+
 class AgentRunError(Exception):
     """Unrecoverable error invoking the agent (missing CLI, timeout, refusal, ...)."""
 
@@ -243,7 +263,8 @@ def _run_cli(prompt, system, backend, model, cmd_template, prompt_via, timeout,
 
     full_prompt = _combine_prompt(system, prompt)
     built = _build_argv(argv_tmpl, model or default_model or "", full_prompt, prompt_via)
-    argv = _resolve_exec(_read_only_argv(backend, built) if read_only else built)
+    argv = _resolve_exec(_deny_argv(backend if not cmd_template else "custom",
+                                    _read_only_argv(backend, built) if read_only else built))
     stdin_data = full_prompt if prompt_via == "stdin" else None
     try:
         env = agent_env(env_extra)

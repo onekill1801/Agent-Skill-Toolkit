@@ -78,8 +78,10 @@ Vì bước 4 chỉ tiến khi có review đã đăng ở head SỐNG và `round
    phải nhánh mặc định / protected (GitLab API) / develop|prod|uat|main|master|release/*|merge/*,
    head sống == `reviewed_head`. Sai → vòng kết thúc (`needs_human` cho lỗi nhánh; head đổi → chỉ kết
    thúc task, tick xử lý head mới).
-3. **prepare** — clone dùng một lần `temp/autofix/<pid>-<iid>-<loop>-<n>` (`git clone --no-hardlinks`
-   từ clone chính; remote = đường dẫn local; không token). Checkout `reviewed_head` → nhánh `autofix`.
+3. **prepare** — clone dùng một lần `temp/autofix/<pid>-<iid>-<loop>-<n>`: `git init` + `fetch --depth 1`
+   đúng `reviewed_head` (ghim tạm `refs/autofix/<loop>-<n>` ở repo nguồn) từ clone/cache của review
+   (`review_ws.open_repo`); remote = đường dẫn local, không token. Clone đủ lịch sử etask qua upload-pack
+   mất > 10 phút (đo 05/12) nên chỉ lấy một commit. Checkout → nhánh `autofix`.
    Resume: xoá clone, làm lại từ `reviewed_head` (vòng đã tính).
 4. **fix** — agent role `implement`, cwd = clone, env `agent_env()` + `GIT_CONFIG_GLOBAL=<file rỗng>`,
    `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`; deny Read/Edit `~/.ssh`, `~/.git-credentials`,
@@ -89,7 +91,16 @@ Vì bước 4 chỉ tiến khi có review đã đăng ở head SỐNG và `round
 5. **verify** — lệnh build/test từ cấu hình TIN CẬY ngoài repo (`work/projects.json` → `autofix`
    của project; mặc định theo stack: maven `mvn -o -q -DskipTests compile test-compile`,
    `mvn -o -q test -Dtest=<list> -DfailIfNoTests=false -Djacoco.skip=true`). Test liên quan = CodeGraph
-   (`cg.py prepare` + `analyze` trên clone, `reviewed_head..HEAD`). Bộ chọn phải trả LỖI tách khỏi
+   (`cg.build_graph` + `cg.select_tests`). Hai bẫy đã đo 05/12 trên etask: (a) `codegraph affected` 0.9.8
+   chỉ đi theo import → 0 test cho file có test cùng package; (b) `codegraph sync` XOÁ cạnh đi vào mọi file nó
+   index lại (BackgroundJobServiceImplTest → Impl: 7 cạnh → 0) → index seed+sync âm thầm mất test. Nên: mỗi
+   loop dựng MỘT đồ thị đầy đủ (`codegraph init` trên clone sạch ở reviewed_head của vòng 1, kiểm đủ mọi file
+   code + sha256, chép ra `temp/autofix/graphs/<pid>-<iid>-<loop>.db`, KHÔNG bao giờ sync). Mỗi vòng coi mọi
+   thay đổi G..S là "đổi" (G = commit của đồ thị) → tập test bao trùm, file bị xoá vẫn còn node để tìm phụ
+   thuộc. Đọc thẳng cạnh calls/references/instantiates/imports, tối đa 2 bước qua file production, trần 300
+   test = lỗi. Giá: init etask ~28 phút, 1,5 GB RAM, một lần mỗi loop. Mỗi test chọn phải là class JVM
+   (FQCN dưới src/test/<lang>/), và báo cáo JUnit phải cho thấy class đó chạy ≥1 test (tests − skipped);
+   không thì `needs_human`. Guard xét TỪNG commit reviewed_head..S. Bộ chọn phải trả LỖI tách khỏi
    "rỗng": exit code ≠ 0 (của CodeGraph VÀ của `git diff` lấy file đổi — `cg._hunks` hiện bỏ qua exit
    code), timeout, JSON hỏng, index không `ready`, danh sách bị cắt (cap 50 của `affected_tests`), tập
    file bộ chọn thấy ≠ `git diff --name-only reviewed_head S` (tự tính, kiểm exit code) → lỗi → `needs_human` (không push). Chỉ "chạy thành công + 0 test" mới là

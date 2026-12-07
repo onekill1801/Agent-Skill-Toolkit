@@ -162,8 +162,10 @@ def save_seed(worktree: str, project_id, branch: str = "") -> bool:
     return True
 
 
-def prepare(worktree: str, project_id, clone_dir: str = "", seed: str = "", branch: str = "") -> dict:
-    """branch = the MR's target branch: the seed is read from / saved to that branch's own slot."""
+def prepare(worktree: str, project_id, clone_dir: str = "", seed: str = "", branch: str = "",
+            sync_timeout: int = 0) -> dict:
+    """branch = the MR's target branch: the seed is read from / saved to that branch's own slot.
+    sync_timeout: seconds for the seed sync (default CODEGRAPH_SYNC_TIMEOUT or 300)."""
     if not available():
         return {"status": "unavailable", "hint": "install codegraph to get impact analysis"}
     t0 = time.time()
@@ -173,7 +175,8 @@ def prepare(worktree: str, project_id, clone_dir: str = "", seed: str = "", bran
     try:
         if src:
             _copy_db(src, local)
-            p = _run(["sync", "-q"], cwd=worktree, timeout=int(os.environ.get("CODEGRAPH_SYNC_TIMEOUT", "300")))
+            p = _run(["sync", "-q"], cwd=worktree,
+                     timeout=sync_timeout or int(os.environ.get("CODEGRAPH_SYNC_TIMEOUT", "300")))
             mode = "seed+sync"
         elif _has_db(local):
             p = _run(["sync", "-q"], cwd=worktree, timeout=300)
@@ -262,6 +265,166 @@ def affected_tests(worktree: str, files: list) -> list:
         return (json.loads(p.stdout or "{}").get("affectedTests") or [])[:50]
     except ValueError:
         return []
+
+
+# --------------------------------------------------------------------------- strict test selection
+
+# a test file, any common stack (same spirit as verify/ladder.PROTECTED, which also covers build config)
+TEST_RX = re.compile(r"(^|/)src/(test|it|integration-?test)/|(^|/)(tests?|__tests__)/|"
+                     r"(Test|Tests|IT)\.(java|kt|scala|groovy)$|(^|/)test_[^/]*\.py$|_test\.(py|go|rb|rs)$|"
+                     r"\.(spec|test)\.[cm]?[jt]sx?$", re.I)
+CODE_EXT = (".java", ".kt", ".scala", ".groovy", ".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".rs")
+
+
+class SelectorError(Exception):
+    """The selector could not decide which tests matter — NEVER the same as "no test matters"."""
+
+
+def _diff_names(worktree: str, base: str, head: str, filt: str) -> list:
+    if not (_SHA.match(base or "") and _SHA.match(head or "")):
+        raise SelectorError(f"not a commit sha: {base!r}..{head!r}")
+    try:
+        p = subprocess.run(["git", "-C", worktree, "diff", "-z", "--name-only", "--no-renames", f"--diff-filter={filt}",
+                            base, head, "--"], capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise SelectorError(f"git diff failed: {e}")
+    if p.returncode != 0:          # cg._hunks ignores this: a failed diff there looks like "nothing changed"
+        raise SelectorError(f"git diff {base[:8]}..{head[:8]} exit {p.returncode}: "
+                            f"{p.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+    return sorted(f for f in p.stdout.decode("utf-8", "surrogateescape").split("\0") if f)
+
+
+def changed_files(worktree: str, base: str, head: str) -> list:
+    """Files that exist at `head` and differ from `base` (a rename = delete + add). Raises SelectorError."""
+    return _diff_names(worktree, base, head, "d")
+
+
+def deleted_files(worktree: str, base: str, head: str) -> list:
+    return _diff_names(worktree, base, head, "D")
+
+
+def _code_files(worktree: str) -> set:
+    try:
+        p = subprocess.run(["git", "-C", worktree, "ls-files", "-z"], capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise SelectorError(f"git ls-files failed: {e}")
+    if p.returncode != 0:
+        raise SelectorError(f"git ls-files exit {p.returncode}")
+    return {f for f in p.stdout.decode("utf-8", "surrogateescape").split("\0") if f.lower().endswith(CODE_EXT)}
+
+
+def _head(worktree: str) -> str:
+    try:
+        p = subprocess.run(["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise SelectorError(f"git rev-parse failed: {e}")
+    if p.returncode != 0:
+        raise SelectorError("git rev-parse HEAD failed")
+    return p.stdout.strip()
+
+
+def build_graph(worktree: str, out_db: str, timeout: int = 3600) -> dict:
+    """A FULL index of the worktree's commit, copied to `out_db` and never synced afterwards.
+
+    Why not a seed + `codegraph sync`: sync drops the incoming edges of every file it re-indexes (measured
+    05/12 on etask: BackgroundJobServiceImplTest -> BackgroundJobServiceImpl, 7 edges before, 0 after a sync
+    that touched the impl) — a synced index silently loses tests. The worktree must be clean; the result is
+    checked complete (every tracked code file indexed with its sha256). Raises SelectorError."""
+    import hashlib
+    if not available():
+        raise SelectorError("codegraph is not installed")
+    commit = _head(worktree)
+    st = subprocess.run(["git", "-C", worktree, "status", "--porcelain"], capture_output=True, text=True, timeout=120)
+    if st.returncode != 0 or st.stdout.strip():
+        raise SelectorError("worktree is not clean: the graph must be exactly one commit")
+    local = os.path.join(worktree, ".codegraph")
+    shutil.rmtree(local, ignore_errors=True)
+    _exclude_index(worktree)
+    t0 = time.time()
+    try:
+        p = _run(["init"], cwd=worktree, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(local, ignore_errors=True)
+        raise SelectorError(f"codegraph init timed out after {timeout}s")
+    except OSError as e:
+        raise SelectorError(f"codegraph init failed: {e}")
+    if p.returncode != 0 or not _has_db(local):
+        raise SelectorError(f"codegraph init exit {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}")
+    db = os.path.join(local, "codegraph.db")
+    code = _code_files(worktree)
+    try:
+        con = sqlite3.connect(db, timeout=30)
+        con.execute("pragma wal_checkpoint(TRUNCATE)")          # one self-contained file to copy
+        idx = {q: h for q, h in con.execute("select path, content_hash from files") if q.lower().endswith(CODE_EXT)}
+        con.close()
+    except sqlite3.Error as e:
+        raise SelectorError(f"index unreadable: {e}")
+    missing, extra = sorted(code - set(idx)), sorted(set(idx) - code)
+    if missing or extra:
+        raise SelectorError(f"index incomplete: {len(missing)} missing {missing[:3]}, {len(extra)} extra {extra[:3]}")
+    for f in sorted(code):
+        with open(os.path.join(worktree, f), "rb") as fh:
+            if hashlib.sha256(fh.read()).hexdigest() != idx[f]:
+                raise SelectorError(f"index does not match {f}")
+    if _head(worktree) != commit:
+        raise SelectorError("HEAD moved while indexing")
+    os.makedirs(os.path.dirname(out_db) or ".", exist_ok=True)
+    tmp = out_db + f".tmp-{os.getpid()}"
+    shutil.copy2(db, tmp)
+    os.replace(tmp, out_db)
+    shutil.rmtree(local, ignore_errors=True)
+    return {"commit": commit, "db": out_db, "files": len(code), "seconds": round(time.time() - t0, 1)}
+
+
+def select_tests(worktree: str, graph_db: str, graph_commit: str, head: str, depth: int = 2, cap: int = 300,
+                 also_since: str = "") -> dict:
+    """Tests that depend on what changed in graph_commit..head, read from a FULL graph of graph_commit
+    (build_graph). Everything changed since the graph's commit counts as changed, so an older complete graph
+    gives a superset (never fewer tests); deleted files are still nodes there, so their dependents are found.
+    Any edge kind (calls / references / instantiates / imports — `codegraph affected` 0.9.x follows imports
+    only), up to `depth` hops through production files.
+
+    {"files": [...], "tests": [...], "hops": n} — or raises SelectorError: no graph, worktree not at head, a git
+    or sqlite error, or more than `cap` tests (never silently cut).
+    "tests": [] means the graph ran and found none."""
+    if not os.path.isfile(graph_db):
+        raise SelectorError(f"no graph at {graph_db}")
+    if _head(worktree) != head:
+        raise SelectorError(f"worktree is not at {head[:10]}")
+    files = set(changed_files(worktree, graph_commit, head)) | set(deleted_files(worktree, graph_commit, head))
+    if also_since and also_since != graph_commit:
+        # this round's own changes: one that restores a file to its graph-commit content cancels out of the
+        # net graph_commit..head diff, yet it changed code that tests depend on
+        files |= set(changed_files(worktree, also_since, head)) | set(deleted_files(worktree, also_since, head))
+    files = sorted(files)
+    is_test = lambda f: bool(TEST_RX.search(f)) and f.lower().endswith(CODE_EXT)   # noqa: E731
+    # a file added after the graph has no node: whoever uses it was changed too (it did not exist before),
+    # and those changed files are in `files` — their dependents are found through the graph
+    try:
+        con = sqlite3.connect(f"file:{graph_db}?mode=ro", uri=True, timeout=10)
+        try:
+            tests = {f for f in files if is_test(f) and os.path.isfile(os.path.join(worktree, f))}
+            seen, frontier, hops = set(files), [f for f in files if not TEST_RX.search(f)], 0
+            while frontier and hops < depth:
+                hops += 1
+                nxt = set()
+                for k in range(0, len(frontier), 400):
+                    chunk = frontier[k:k + 400]
+                    q = ("select distinct s.file_path from edges e join nodes t on t.id=e.target "
+                         "join nodes s on s.id=e.source where t.file_path in (%s) and s.file_path<>t.file_path"
+                         % ",".join("?" * len(chunk)))
+                    nxt.update(r[0] for r in con.execute(q, chunk) if r[0])
+                nxt -= seen
+                seen |= nxt
+                tests |= {f for f in nxt if is_test(f) and os.path.isfile(os.path.join(worktree, f))}
+                frontier = sorted(f for f in nxt if not TEST_RX.search(f))
+                if len(tests) > cap:
+                    raise SelectorError(f"more than {cap} tests depend on the change (not cut silently)")
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise SelectorError(f"graph unreadable: {e}")
+    return {"files": files, "tests": sorted(tests), "hops": hops}
 
 
 def analyze(worktree: str, base: str, head: str, title: str = "", out: str = "") -> dict:

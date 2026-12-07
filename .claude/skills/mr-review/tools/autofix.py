@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """MR autofix loop — review → fix → review again, until no blocker/major (max 3 fix rounds).
-Spec: docs/design/mr-autofix-loop.md (v4). Increment 1: ledger + tick (decisions only).
+Spec: docs/design/mr-autofix-loop.md (v4). Increment 1: ledger + tick (decisions). Increment 2: the round task (autofix_round.py), no push yet.
 
     python autofix.py tick [--json]            # one pass: decide per MR (MR_AUTOFIX=shadow only logs)
     python autofix.py status [<project> <iid>] # ledgers
@@ -30,6 +30,8 @@ SEV_FIX = ("blocker", "major", "minor")
 CLOSED = ("passed", "stopped", "needs_human", "cancelled")
 KIND = "mr_autofix"
 MAX_REVIEW_REQUESTS = 2          # per loop and head: a review that keeps failing goes to a human
+ENTRY_KEYS = ("round", "head_sha", "review_file", "prev_file", "review_file_sha", "archive_failed")
+OPEN_TASK = ("queued", "running", "paused_quota")   # a blocked round = needs a human (closes the loop)
 
 
 # ----------------------------------------------------------------------------- config
@@ -273,7 +275,8 @@ def decide(ledger: dict, job: dict, mr: dict, request_at: int, open_task: bool, 
     led["rounds_used"] = n                     # consumed BEFORE the task exists: never a 4th round
     led["rounds"] = list(led.get("rounds") or []) + [{
         "n": n, "reviewed_head": head, "review_file": entry.get("review_file"),
-        "prev_file": entry.get("prev_file"), "task_ref": task_ref(led, job, n), "at": now}]
+        "prev_file": entry.get("prev_file"), "entry": {k: entry[k] for k in ENTRY_KEYS if k in entry},
+        "task_ref": task_ref(led, job, n), "at": now}]
     return led, {"do": "start_round", "n": n, "head": head, "blocking": found["blocking"],
                  "items": len([it for it in found["items"] if it.get("severity") in SEV_FIX])}
 
@@ -285,9 +288,35 @@ def task_ref(led: dict, job: dict, n: int) -> str:
 # ----------------------------------------------------------------------------- tick
 
 def _task_by_ref(st, ref: str):
-    row = st.db.execute("select id, status from tasks where kind=? and ref=? order by created desc limit 1",
+    row = st.db.execute("select id, status, last_error from tasks where kind=? and ref=? order by created desc limit 1",
                         (KIND, ref)).fetchone()
-    return {"id": row[0], "status": row[1]} if row else None
+    return {"id": row[0], "status": row[1], "error": row[2]} if row else None
+
+
+def mr_head(mr: dict) -> str:
+    return (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha") or ""
+
+
+def execute(store, led: dict, job: dict, action: dict) -> dict:
+    """Carry out an action in MR_AUTOFIX=on (the ledger is already saved: a crash after this point is
+    recovered by the next tick). Returns what was done."""
+    pid, iid = job.get("project_id"), job.get("iid")
+    if action["do"] == "start_round":
+        r = next(x for x in led["rounds"] if x["n"] == action["n"])
+        t = store.add(KIND, r["task_ref"], title=f"autofix r{r['n']} {job.get('project_path') or pid}!{iid}",
+                      data={"project_id": pid, "iid": iid, "loop_id": led.get("loop_id"), "n": r["n"],
+                            "reviewed_head": r["reviewed_head"], "entry": r.get("entry") or {
+                                "review_file": r.get("review_file"), "prev_file": r.get("prev_file")}},
+                      resource=f"mr:{pid}-{iid}", max_attempts=2)
+        return {"task": t["id"]}
+    if action["do"] == "enqueue_review":
+        import review_flow
+        try:
+            res = review_flow.enqueue(pid, iid, source="autofix", requester="autofix")
+        except (ValueError, RuntimeError, PermissionError) as e:
+            return {"enqueue_error": str(e)[:200]}
+        return {"review_task": res.get("task_id"), "same_head": bool(res.get("same_head"))}
+    return {}
 
 
 def _log_shadow(rec: dict) -> None:
@@ -301,6 +330,10 @@ def tick(store=None) -> dict:
     m = mode()
     if m == "off":
         return {"mode": m, "actions": []}
+    if m == "on" and store is None:
+        from agent_skill_toolkit.core import store as store_mod
+        with store_mod.Store() as st:
+            return tick(st)
     me, fid = my_gitlab_username(), my_fchat_id()
     since = enabled_since()
     out = []
@@ -324,10 +357,22 @@ def tick(store=None) -> dict:
             except Exception as e:  # noqa: BLE001 — GitLab unreachable: next tick
                 out.append({"job": job.get("id"), "error": str(e)[:200]})
                 continue
-            open_task = False
+            open_task, t = False, None
             if led.get("status") == "running" and led.get("rounds") and store is not None:
                 t = _task_by_ref(store, led["rounds"][-1]["task_ref"])
-                open_task = bool(t and t["status"] not in ("done", "failed", "cancelled"))
+                open_task = bool(t and t["status"] in OPEN_TASK)
+                if t and t["status"] == "blocked":
+                    led.update(status="needs_human", closed_at=rc.now(),
+                               reason=f"round {led['rounds'][-1].get('n')}: {(t.get('error') or 'blocked')[:300]}")
+                    save_ledger(pid, iid, led)
+                    out.append({"job": job.get("id"), "loop": led.get("loop_id"), "do": "needs_human",
+                                "why": led["reason"]})
+                    continue
+                if not t and m == "on" and mr_head(mr) == led["rounds"][-1].get("reviewed_head"):
+                    # round reserved, task never created (crash between the two writes): create it now
+                    out.append({"job": job.get("id"), **execute(store, led, job, {"do": "start_round",
+                                                                                  "n": led["rounds"][-1]["n"]})})
+                    continue
             pending = job.get("status") in ("queued", "running", "stale")
             new, action = decide(led, job, mr, req, open_task, max_n=max_rounds(), review_pending=pending,
                                  retry_s=rc.cfg_int("MR_AUTOFIX_REVIEW_RETRY_SEC", 600))
@@ -338,7 +383,9 @@ def tick(store=None) -> dict:
             out.append(rec)
             if m == "shadow":
                 _log_shadow(rec)
-            # increment 3 executes: start_round -> store.add, enqueue_review, passed/stopped -> comment + FChat
+            else:
+                rec.update(execute(store, new, job, action))
+            # increment 3: passed / stopped / needs_human -> MR comment + FChat
     return {"mode": m, "actions": out}
 
 
