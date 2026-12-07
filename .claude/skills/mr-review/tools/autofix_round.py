@@ -546,9 +546,13 @@ def step_push(ctx) -> dict:
     try:
         # from the main repo (its config, not the clone's: the fixer could have edited the clone's .git)
         repo.git("fetch", "--quiet", "--no-tags", pathlib.Path(clone).resolve().as_uri(), f"+refs/heads/autofix:{pin}")
-        got = repo.git("rev-parse", pin).strip()
-        if got != sha:
+        # seen once on the shared review cache (07/12): fetch exit 0 but the pin ref absent. What matters is
+        # the OBJECT: S is content-addressed, so having it == having exactly the verified commit
+        got = repo.git("rev-parse", "--verify", "-q", pin, check=False).strip()
+        if got and got != sha:
             raise E.NeedsHuman(f"the clone's branch is at {got[:10]}, not the verified {sha[:10]}")
+        if not repo.has(sha):
+            raise RuntimeError(f"verified commit {sha[:10]} not in {repo.path} after fetch (pin {got or 'missing'})")
         bad = guard(repo.path, base, sha)
         if bad:
             raise E.NeedsHuman("guard (main repo): " + "; ".join(bad[:8]))
