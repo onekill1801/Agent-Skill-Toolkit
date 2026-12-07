@@ -184,6 +184,25 @@ class BuildGraphTest(Repo):
         with self.assertRaises(cg.SelectorError):
             self.run_build(dirty=True)
 
+    def _skip_dir_unless_opted_in(self, name):
+        """codegraph's built-in skip of `name/` dirs, lifted by `!name/` in .git/info/exclude."""
+        def mutate(con):
+            excl = open(os.path.join(self.d, ".git", "info", "exclude"), encoding="utf-8").read().split()
+            if f"!{name}/" not in excl:
+                con.execute("delete from files where path like ?", (f"%/{name}/%",))
+        return mutate
+
+    def test_tracked_code_in_default_skipped_dir_is_opted_in(self):
+        # etask!2139: module/reporting/coverage/*.java — codegraph skips any `coverage/` dir
+        self.commit("src/main/java/a/coverage/Cov.java", "class Cov {}\n")
+        g = self.run_build(self._skip_dir_unless_opted_in("coverage"))
+        self.assertTrue(os.path.isfile(g["db"]))
+
+    def test_unknown_skipped_dir_is_opted_in_on_retry(self):
+        self.commit("src/main/java/a/weird/W.java", "class W {}\n")
+        g = self.run_build(self._skip_dir_unless_opted_in("weird"))
+        self.assertTrue(os.path.isfile(g["db"]))
+
 
 class GuardTest(Repo):
     def test_production_change_passes(self):

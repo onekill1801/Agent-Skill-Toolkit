@@ -100,6 +100,47 @@ def _exclude_index(worktree: str) -> None:
         pass
 
 
+# Directory names codegraph skips by default (dependency / build / report dirs) even when git tracks code
+# in them — e.g. etask `module/reporting/coverage/*.java` (07/12/2026 etask!2139: "index incomplete: 2 missing").
+# A `!name/` line in .git/info/exclude is codegraph's documented opt-in; for git itself a negation there can
+# only undo info/exclude or core.excludesFile patterns, never a repo .gitignore.
+DEFAULT_SKIPPED_DIRS = ("coverage", "build", "dist", "target", "vendor", "out", "bin", "obj", "tmp", "temp",
+                        "venv", ".venv", "env", "Pods", "__pycache__", "generated", "gen", "lib", "libs")
+
+
+def _info_exclude_path(worktree: str) -> str:
+    common = subprocess.run(["git", "-C", worktree, "rev-parse", "--git-common-dir"], capture_output=True,
+                            text=True, timeout=30).stdout.strip()
+    if not common:
+        return ""
+    return os.path.join(common if os.path.isabs(common) else os.path.join(worktree, common), "info", "exclude")
+
+
+def _reinclude_dirs(worktree: str, names) -> list:
+    """Append `!name/` for each directory name (idempotent). Returns the names newly added."""
+    names = sorted({n for n in names if n and n not in (".git", ".codegraph", "node_modules")})
+    if not names:
+        return []
+    try:
+        path = _info_exclude_path(worktree)
+        if not path:
+            return []
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        cur = open(path, encoding="utf-8", errors="replace").read() if os.path.isfile(path) else ""
+        have = set(cur.split())
+        add = [n for n in names if f"!{n}/" not in have]
+        if add:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(("" if cur.endswith("\n") or not cur else "\n") + "".join(f"!{n}/\n" for n in add))
+        return add
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _dir_names(files) -> set:
+    return {part for f in files for part in f.replace("\\", "/").split("/")[:-1]}
+
+
 def _seed_store(project_id, branch: str = "") -> str:
     """One seed per (project, target branch): branches that differ a lot (etask merge/rfc vs
     merge/rfc-into-vitess) would otherwise re-index every differing file each time they alternate."""
@@ -338,27 +379,39 @@ def build_graph(worktree: str, out_db: str, timeout: int = 3600) -> dict:
     if st.returncode != 0 or st.stdout.strip():
         raise SelectorError("worktree is not clean: the graph must be exactly one commit")
     local = os.path.join(worktree, ".codegraph")
-    shutil.rmtree(local, ignore_errors=True)
     _exclude_index(worktree)
-    t0 = time.time()
-    try:
-        p = _run(["init"], cwd=worktree, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        shutil.rmtree(local, ignore_errors=True)
-        raise SelectorError(f"codegraph init timed out after {timeout}s")
-    except OSError as e:
-        raise SelectorError(f"codegraph init failed: {e}")
-    if p.returncode != 0 or not _has_db(local):
-        raise SelectorError(f"codegraph init exit {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}")
-    db = os.path.join(local, "codegraph.db")
     code = _code_files(worktree)
-    try:
-        con = sqlite3.connect(db, timeout=30)
-        con.execute("pragma wal_checkpoint(TRUNCATE)")          # one self-contained file to copy
-        idx = {q: h for q, h in con.execute("select path, content_hash from files") if q.lower().endswith(CODE_EXT)}
-        con.close()
-    except sqlite3.Error as e:
-        raise SelectorError(f"index unreadable: {e}")
+    # tracked code under a dir codegraph skips by default: opt it back in BEFORE the (slow) index
+    _reinclude_dirs(worktree, _dir_names(code) & set(DEFAULT_SKIPPED_DIRS))
+    db = os.path.join(local, "codegraph.db")
+    t0 = time.time()
+
+    def index() -> dict:
+        shutil.rmtree(local, ignore_errors=True)
+        try:
+            p = _run(["init"], cwd=worktree, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            shutil.rmtree(local, ignore_errors=True)
+            raise SelectorError(f"codegraph init timed out after {timeout}s")
+        except OSError as e:
+            raise SelectorError(f"codegraph init failed: {e}")
+        if p.returncode != 0 or not _has_db(local):
+            raise SelectorError(f"codegraph init exit {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}")
+        try:
+            con = sqlite3.connect(db, timeout=30)
+            con.execute("pragma wal_checkpoint(TRUNCATE)")          # one self-contained file to copy
+            got = {q: h for q, h in con.execute("select path, content_hash from files")
+                   if q.lower().endswith(CODE_EXT)}
+            con.close()
+        except sqlite3.Error as e:
+            raise SelectorError(f"index unreadable: {e}")
+        return got
+
+    idx = index()
+    missing = sorted(code - set(idx))
+    # a skip rule not in DEFAULT_SKIPPED_DIRS: opt the missing files' directories in and index ONCE more
+    if missing and _reinclude_dirs(worktree, _dir_names(missing)):
+        idx = index()
     missing, extra = sorted(code - set(idx)), sorted(set(idx) - code)
     if missing or extra:
         raise SelectorError(f"index incomplete: {len(missing)} missing {missing[:3]}, {len(extra)} extra {extra[:3]}")
