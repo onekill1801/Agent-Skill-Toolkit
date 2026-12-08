@@ -14,6 +14,8 @@ Số cộng dồn (db, tablet) để nguyên; `report` lấy hiệu hai dòng đ
 
   python agentkit.py etask_capacity run              # thu 1 dòng
   python agentkit.py etask_capacity report [--date D] # tóm tắt theo giờ
+  python agentkit.py etask_capacity compare --deploy 0.293.45 [--days 3] [--hours 8-17|--all-hours] [--json]
+  python agentkit.py etask_capacity compare --before D1:D2 --after D3:D4 [...]   # so trước/sau (chỉ đọc file)
   python agentkit.py etask_capacity install-timer     # systemd user: phút 17 mỗi giờ
 Kế hoạch: temp/etask-100x/PLAN.md (G0-M1).
 """
@@ -31,6 +33,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import prod_snapshot as ps  # noqa: E402  (Kibana helper dùng chung)
+import runpy  # noqa: E402
+
+runpy.run_path(os.path.join(HERE, "..", "..", "_runtime", "bootstrap.py"))["activate"]()
+from agent_skill_toolkit.workflows.steward import capacity as C  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
 OUT = os.path.join(ROOT, "work", "metrics", "etask-capacity")
@@ -127,7 +133,9 @@ def api(end=None):
             c["mx"] = max(c["mx"], b["mx"]["value"] or 0)
             for bk, bv in b["bands"]["buckets"].items():
                 c["b"][bk] = c["b"].get(bk, 0) + bv["doc_count"]
+    # top 300 by time + every route busy enough to be judged against the SLO (prod_detect slo_api)
     top = dict(sorted(routes.items(), key=lambda kv: -kv[1]["t"])[:300])
+    top.update({k: v for k, v in routes.items() if v["n"] >= C.SLO_MIN_REQ})
     pv = a["pct"]["values"]
     return {"from": start.isoformat(), "to": end.isoformat(), "requests": n,
             "time_sum_s": round(a["sum"]["value"] or 0, 1), "5xx": a["e5"]["doc_count"],
@@ -305,6 +313,59 @@ def report(date):
         print(" | ".join(s))
 
 
+def _day_range(spec):
+    """'2026-12-01:2026-12-05' -> [01 00:00, 06 00:00) ICT; one date = that day."""
+    a, _, b = spec.partition(":")
+    lo = dt.datetime.fromisoformat(a).replace(tzinfo=TZ)
+    hi = dt.datetime.fromisoformat(b or a).replace(tzinfo=TZ) + dt.timedelta(days=1)
+    return lo, hi
+
+
+def compare(a):
+    rows = C.load_rows(OUT)
+    hours = None if a.all_hours else tuple(int(x) for x in a.hours.split("-"))
+    wd = not a.all_hours
+    if a.deploy:
+        deps = _deploys()
+        try:
+            (b0, b1), (a0, a1) = C.deploy_windows(C.deploy_marks(rows, deps), a.deploy, a.days, dt.datetime.now(TZ))
+        except KeyError as e:
+            print(json.dumps({"error": True, "message": str(e)}, ensure_ascii=False))
+            return 1
+    else:
+        if not (a.before and a.after):
+            print(json.dumps({"error": True, "message": "cần --deploy V hoặc cả --before D1:D2 và --after D3:D4"},
+                             ensure_ascii=False))
+            return 1
+        (b0, b1), (a0, a1) = _day_range(a.before), _day_range(a.after)
+    bef, aft = C.select(rows, b0, b1, hours, wd), C.select(rows, a0, a1, hours, wd)
+    A, B = C.aggregate(bef, lo=b0, hi=b1), C.aggregate(aft, lo=a0, hi=a1)
+    head = {"before": [b0.isoformat(), b1.isoformat()], "after": [a0.isoformat(), a1.isoformat()],
+            "filter": "mọi giờ" if a.all_hours else f"T2–T6, giờ {a.hours}"}
+    if a.json:
+        print(json.dumps({**head, "before_metrics": A, "after_metrics": B}, ensure_ascii=False, indent=1, default=str))
+        return 0
+    print(f"trước {b0:%d/%m %H:%M} → {b1:%d/%m %H:%M} · sau {a0:%d/%m %H:%M} → {a1:%d/%m %H:%M} · {head['filter']}")
+    if not bef or not aft:
+        print("CẢNH BÁO: một bên không có dòng số đo nào — chuỗi etask-capacity chưa phủ khoảng này")
+    print(C.render(C.compare_lines(A, B, a.groups)))
+    print("SLO: THƯỜNG = >=95% request <200 ms; NẶNG (dashboard, search-project, org/…) = >=95% <1 s; "
+          f"route xét khi >= {C.SLO_MIN_REQ} req/giờ")
+    return 0
+
+
+def _deploys():
+    f = os.path.join(ROOT, "work", "metrics", "etask-stats", "deploys.jsonl")
+    out = []
+    if os.path.exists(f):
+        for line in open(f, encoding="utf-8"):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return out
+
+
 def install_timer():
     unit = os.path.expanduser("~/.config/systemd/user")
     os.makedirs(unit, exist_ok=True)
@@ -346,8 +407,19 @@ def main():
     r.add_argument("--only", help="phần cần thu, vd api,db")
     rp = sub.add_parser("report")
     rp.add_argument("--date", default=dt.datetime.now(TZ).date().isoformat())
+    cp = sub.add_parser("compare", help="so trước/sau theo bản deploy hoặc khoảng ngày (chỉ đọc file)")
+    cp.add_argument("--deploy", help="image, vd 0.293.45 (mốc từ etask-stats/deploys.jsonl + pods.image)")
+    cp.add_argument("--days", type=float, default=3, help="độ dài tối đa mỗi bên với --deploy (ngày)")
+    cp.add_argument("--before", help="D1:D2 (ngày, gồm cả D2)")
+    cp.add_argument("--after", help="D3:D4")
+    cp.add_argument("--hours", default="8-17", help="giờ làm việc so cùng mức tải (mặc định 8-17, chỉ T2–T6)")
+    cp.add_argument("--all-hours", action="store_true", help="không lọc giờ / ngày")
+    cp.add_argument("--groups", type=int, default=12, help="số nhóm route hiển thị")
+    cp.add_argument("--json", action="store_true")
     sub.add_parser("install-timer")
     a = ap.parse_args()
+    if a.cmd == "compare":
+        return compare(a)
     if a.cmd == "run":
         return run(set(a.only.split(",")) if a.only else None)
     if a.cmd == "report":

@@ -16,6 +16,12 @@ Rules (each needs enough traffic + a baseline, else it stays silent — no basel
   log_spike   an error kind far above its baseline                -> S3
   pods        pods not ready / restarts went up                   -> S2
   kafka_lag   consumer lag high and growing                       -> S2
+etask-capacity (etask_capacity.py rows, absolute SLO thresholds — no baseline, PLAN etask ×100 G0-M11;
+OFF unless PROD_DETECT_CAPACITY=on in the environment or .env — the hourly timer runs with --apply):
+  slo_api     routes missing p95 < 200 ms (THƯỜNG) / < 1 s (NẶNG) in the latest hour -> S3, one item per class
+  tx_slots    etask_global avg concurrent transactions > 50 % of the pool (80)      -> S2
+  reflag      sync_reference_tables lag > 60 s (or a stream not Running)            -> S2 (S1 > 600 s)
+  outbox_age  oldest PENDING outbox row > 60 s                                      -> S2
 Every evidence line names the last deploy within 24 h (deploys.jsonl), when there is one.
 """
 
@@ -27,8 +33,9 @@ import sqlite3
 import statistics
 import time
 
-from agent_skill_toolkit.core import paths
+from agent_skill_toolkit.core import env, paths
 
+from . import capacity as C
 from . import ledger as L
 
 VN = dt.timezone(dt.timedelta(hours=7))
@@ -41,7 +48,13 @@ MIN_PATH_REQ = 50
 # informational log kinds (counters, not problems)
 IGNORE_KINDS = {"warn", "kafka_consumed", "push_sent", "push_attempt", "push_no_device", "es_allocation"}
 IGNORE_PREFIXES = ("measure",)
-SERVICE_PROJECT = {"etask-stats": "etask"}
+SERVICE_PROJECT = {"etask-stats": "etask", "etask-capacity": "etask"}
+CAPACITY_SERVICES = {"etask-capacity"}       # rows keyed by taken_at (etask_capacity.py), checked by check_capacity
+TX_SLOT_LIMIT = 0.5 * C.TX_CAP_DEFAULT
+REFLAG_S, REFLAG_S1_S = 60, 600
+OUTBOX_AGE_S = 60
+CAPACITY_CORE = ("api", "tablet", "reflag", "outbox")
+LIVE_H = 1.5              # capacity rows older than this are history (collector :17, detector :25)
 # catch-all kinds ("any ERROR line"): a handful at a quiet hour is normal — "new" needs real volume
 GENERIC_KINDS = {"error"}
 NEW_MIN, NEW_MIN_GENERIC = 5, 50
@@ -274,9 +287,116 @@ def check_service(service: str, recs: list, dps: list = None, now: dt.datetime =
     return {"service": service, "last_hour": last["hour"], "detections": out, "notes": notes}
 
 
+def check_capacity(service: str, rows: list, dps: list = None, now: dt.datetime = None) -> dict:
+    """Absolute SLO rules over etask_capacity rows (sorted by taken_at)."""
+    now = now or dt.datetime.now(VN)
+    project = SERVICE_PROJECT.get(service, service)
+    out = []
+    if not rows:
+        return {"service": service, "detections": [], "notes": ["no snapshots"]}
+    last = rows[-1]
+    lt = C.ts(last)
+    # a scheduled run writes every section; `run --only x` rows must not hide a stopped timer
+    full = [r for r in rows if all(k in r for k in CAPACITY_CORE)]
+    ref = full[-1] if full else last
+    age_h = (now - C.ts(ref)).total_seconds() / 3600
+    if age_h >= STALE_H + 1:
+        out.append(_det(service, "toolkit", "stale", "", "S2", f"Bộ thu số {service} ngừng ghi",
+                        f"lần thu đủ cuối {ref['taken_at']} ({age_h:.0f} giờ trước) — timer agentkit-etask-capacity có chạy không?"))
+    for sec in CAPACITY_CORE + ("db", "kafka", "pods"):
+        tail = [r for r in rows if sec in r][-BLIND_H:]
+        if len(tail) == BLIND_H and all(not _ok(r[sec]) for r in tail):
+            out.append(_det(service, "toolkit", "collector", sec, "S2", f"Bộ thu số {service}/{sec} mù",
+                            f"{BLIND_H} lần liền lỗi tới {tail[-1]['taken_at']}: {str(tail[-1][sec].get('error'))[:200]}"))
+    dep = _recent_deploy(dps or [], lt.replace(minute=0, second=0, microsecond=0))
+    missing = []
+
+    def live(sec, n=1):
+        """The newest n rows carrying `sec`, only if all are usable, the newest is not older than the newest
+        full run and is fresh (live state): never fall back to an older value when the latest collection of
+        that section failed or was skipped."""
+        have = [r for r in rows if sec in r][-n:]
+        if len(have) == n and all(_ok(r[sec]) for r in have) and C.ts(have[-1]) >= C.ts(ref) and \
+                (now - C.ts(have[-1])).total_seconds() <= LIVE_H * 3600:
+            return have
+        missing.append(sec)
+        return None
+
+    # --- API SLO: newest API section; a route is judged from SLO_MIN_REQ requests in the hour
+    la = live("api")
+    la = la[0] if la else None
+    if la:
+        miss = C.slo_api(la["api"])
+        for cls, label, edge in (("normal", "THƯỜNG", "200 ms"), ("heavy", "NẶNG", "1 s")):
+            bad = miss[cls]
+            if not bad:
+                continue
+            judged = C.judged_routes(la["api"], cls == "heavy")
+            top = "; ".join(f"{k} {share:.0%} <{edge} ({n} req)" for k, n, share, _ in bad[:5])
+            out.append(_det(service, project, "slo_api", cls, "S3",
+                            f"etask prod: {len(bad)}/{judged} route {label} vượt SLO p95 {edge}",
+                            f"{la['api'].get('from', '')[11:16]}–{la['api'].get('to', '')[11:16]}: {top}{dep}"))
+
+    # --- transaction slots on etask_global (FoundRowsPool = the real tx pool)
+    pair = live("tablet", 2)
+    tb = C.tx_busy(*pair) if pair else None
+    if pair and not tb:
+        missing.append("tablet")                  # gap or tablet restart between the two rows
+    if tb:
+        busy, cap, waits = tb
+        if busy > TX_SLOT_LIMIT:                  # absolute: 50 % of the agreed 80, whatever the pool reports
+            inuse = pair[1]["tablet"].get("FoundRowsPoolInUse")
+            out.append(_det(service, project, "tx_slots", "etask_global", "S2",
+                            "etask prod: slot transaction etask_global vượt 50% trần",
+                            f"{pair[0]['taken_at'][11:16]}–{pair[1]['taken_at'][11:16]}: TB {busy:.1f} slot (ngưỡng {TX_SLOT_LIMIT:.0f}, trần pool {cap}), "
+                            f"InUse lúc đo {inuse}, chờ pool +{waits}{dep}"))
+
+    # --- reference tables replication lag
+    rr = live("reflag")
+    rr = rr[0] if rr else None
+    if rr:
+        f = rr["reflag"]
+        mx, stopped = f.get("max_s") or 0, f.get("not_running") or 0
+        if mx > REFLAG_S or stopped:
+            worst = ", ".join(f"{s}:{v}s" for s, v in (f.get("worst") or [])[:5])
+            out.append(_det(service, project, "reflag", "sync_reference_tables", "S1" if mx > REFLAG_S1_S else "S2",
+                            "etask prod: reference lag sync_reference_tables vượt 60 s",
+                            f"{rr['taken_at'][11:16]}: max {mx} s, {f.get('over_60s', 0)}/{f.get('streams')} stream > 60 s, "
+                            f"{stopped} không Running · tệ nhất {worst}{dep}"))
+
+    # --- outbox: oldest PENDING row
+    ro = live("outbox")
+    ro = ro[0] if ro else None
+    if ro:
+        pend = (ro["outbox"].get("by_status") or {}).get("PENDING") or {}
+        if (pend.get("oldest_s") or 0) > OUTBOX_AGE_S:
+            out.append(_det(service, project, "outbox_age", "PENDING", "S2",
+                            "etask prod: outbox PENDING kẹt quá 60 s",
+                            f"{ro['taken_at'][11:16]}: dòng cũ nhất {pend.get('oldest_s')} s, PENDING {pend.get('n')}{dep}"))
+    notes = [f"không có số sống cho: {', '.join(sorted(set(missing)))}"] if missing else []
+    # blind = some rule could not look this run -> recovered() must not read the silence as "fixed"
+    return {"service": service, "last_hour": last["taken_at"][:16].replace("T", " "), "detections": out,
+            "notes": notes, "blind": bool(missing)}
+
+
+def capacity_enabled() -> bool:
+    return (env.get("PROD_DETECT_CAPACITY") or "").strip().lower() in ("1", "on", "true", "yes")
+
+
 def run(folder: str = "", only: list = None, now: dt.datetime = None) -> list:
-    return [check_service(s, load(s, folder, now=now), deploys(s, folder), now=now)
-            for s in services(folder) if not only or s in only]
+    out = []
+    for s in services(folder):
+        if only and s not in only:
+            continue
+        if s in CAPACITY_SERVICES:
+            if not capacity_enabled():
+                out.append({"service": s, "detections": [], "notes": ["tắt (PROD_DETECT_CAPACITY=on để bật)"]})
+                continue
+            dps = deploys(s, folder) or deploys("etask-stats", folder)
+            out.append(check_capacity(s, C.load_rows(os.path.join(folder or metrics_dir(), s)), dps, now=now))
+        else:
+            out.append(check_service(s, load(s, folder, now=now), deploys(s, folder), now=now))
+    return out
 
 
 def apply(results: list, path: str = "") -> list:
@@ -335,7 +455,7 @@ def recovered(results: list, path: str = "", now: float = None, quiet_h: float =
     for r in results:
         rules = {d["rule"] for d in r.get("detections", [])}
         firing |= {d["fingerprint"] for d in r.get("detections", [])}
-        if r.get("last_hour") and not rules & {"collector", "stale"}:
+        if r.get("last_hour") and not r.get("blind") and not rules & {"collector", "stale"}:
             healthy.add(r["service"])
     out = []
     try:
