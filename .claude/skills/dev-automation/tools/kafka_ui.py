@@ -26,6 +26,8 @@ Usage:
         --expect-contains '"uid":42' --expect-min-count 1
     python kafka_ui.py produce --cluster <name> --topic <t> --value '{"uid":42}' --key 42
     python kafka_ui.py login-check        # just verify auth works
+    python kafka_ui.py lag --cluster <name> --topic <t> [--group G] [--rate 60]
+        # consumer lag per partition (+ in/out msg/s over --rate seconds)
 
 Output: a single JSON object.
 """
@@ -191,6 +193,65 @@ def cmd_topic(args) -> dict:
             "internal": d.get("internal")}
 
 
+def _group_snapshot(cluster, group, topic):
+    s, b = _req("GET", f"/api/clusters/{urllib.parse.quote(cluster)}"
+                      f"/consumer-groups/{urllib.parse.quote(group)}")
+    d = json.loads(b)
+    parts = {}
+    for p in d.get("partitions", []):
+        if p.get("topic") != topic:
+            continue
+        cur, end = p.get("currentOffset"), p.get("endOffset")
+        lag = p.get("messagesBehind")
+        if lag is None and cur is not None and end is not None:
+            lag = end - cur
+        parts[p["partition"]] = {"current": cur, "end": end, "lag": lag,
+                                 "host": p.get("host"),
+                                 "consumer": (p.get("consumerId") or "")[-12:]}
+    return d, parts
+
+
+def cmd_lag(args) -> dict:
+    """Consumer-group lag per partition; --rate N also measures in/out msg/s over N s."""
+    c, t = urllib.parse.quote(args.cluster), urllib.parse.quote(args.topic)
+    try:
+        _ensure_login()
+        groups = [args.group] if args.group else None
+        if groups is None:
+            s, b = _req("GET", f"/api/clusters/{c}/topics/{t}/consumer-groups")
+            groups = [g.get("groupId") for g in json.loads(b) if isinstance(g, dict)]
+        out = []
+        for g in groups:
+            d, a = _group_snapshot(args.cluster, g, args.topic)
+            item = {"group": g, "state": d.get("state"), "members": d.get("members"),
+                    "total_lag": sum((v["lag"] or 0) for v in a.values())}
+            if args.rate:
+                t0 = time.time()
+                time.sleep(args.rate)
+                _, b2 = _group_snapshot(args.cluster, g, args.topic)
+                dt = time.time() - t0
+                for p, v in b2.items():
+                    if p in a and None not in (v["end"], a[p]["end"], v["current"], a[p]["current"]):
+                        v["in_per_s"] = round((v["end"] - a[p]["end"]) / dt, 2)
+                        v["out_per_s"] = round((v["current"] - a[p]["current"]) / dt, 2)
+                a = b2
+                item["total_lag"] = sum((v["lag"] or 0) for v in a.values())
+                item["in_per_s"] = round(sum(v.get("in_per_s", 0) for v in a.values()), 2)
+                item["out_per_s"] = round(sum(v.get("out_per_s", 0) for v in a.values()), 2)
+            item["partitions"] = [{"p": p, **a[p]} for p in sorted(a)]
+            out.append(item)
+    except (RuntimeError, urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
+        return {"error": True, "passed": False, "message": f"lag failed: {e}"}
+    checks = []
+    if args.expect_max_lag is not None:
+        for it in out:
+            checks.append({"check": f"lag {it['group']} <= {args.expect_max_lag}",
+                           "actual": it["total_lag"], "passed": it["total_lag"] <= args.expect_max_lag})
+    return {"passed": all(x["passed"] for x in checks) if checks else True,
+            "cluster": args.cluster, "topic": args.topic,
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"), "groups": out, "checks": checks}
+
+
 def cmd_messages(args) -> dict:
     """Read recent messages via the Kafka UI SSE stream (newest first)."""
     try:
@@ -317,6 +378,13 @@ def main() -> int:
     m.add_argument("--expect-contains")
     m.add_argument("--expect-min-count", type=int)
 
+    lg = sub.add_parser("lag", parents=[common], help="consumer-group lag per partition (read-only)")
+    lg.add_argument("--cluster", required=True)
+    lg.add_argument("--topic", required=True)
+    lg.add_argument("--group", help="consumer group (default: every group on the topic)")
+    lg.add_argument("--rate", type=int, default=0, help="also measure in/out msg/s over N seconds")
+    lg.add_argument("--expect-max-lag", type=int)
+
     pr = sub.add_parser("produce", parents=[common], help="WRITE: send one message to a topic")
     pr.add_argument("--cluster", required=True)
     pr.add_argument("--topic", required=True)
@@ -332,7 +400,7 @@ def main() -> int:
         return pc.emit(err)
     handlers = {
         "login-check": cmd_login_check, "clusters": cmd_clusters,
-        "topics": cmd_topics, "topic": cmd_topic, "messages": cmd_messages,
+        "topics": cmd_topics, "topic": cmd_topic, "messages": cmd_messages, "lag": cmd_lag,
         "produce": cmd_produce,
     }
     try:

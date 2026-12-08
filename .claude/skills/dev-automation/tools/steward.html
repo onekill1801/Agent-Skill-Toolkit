@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Steward — sổ việc</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --line: #e3e6ea; --text: #1d232b; --muted: #6b7480;
+  --accent: #2f6fdb; --ok: #1f9d55; --warn: #c27c0e; --bad: #d14343; --info: #6b52c8; --chip: #eef1f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #12151a; --panel: #1a1f26; --line: #2a313b; --text: #e3e7ec; --muted: #8b95a3;
+    --accent: #6b9cf0; --ok: #46c27f; --warn: #e2a33b; --bad: #ef6b6b; --info: #a08cf0; --chip: #232a33; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line);
+  padding: 10px 16px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+header h1 { font-size: 16px; margin: 0; }
+.meta { color: var(--muted); font-size: 12px; }
+.spacer { flex: 1; }
+a { color: var(--accent); text-decoration: none; }
+button, select, input, textarea { font: inherit; background: var(--chip); color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 10px; }
+button { cursor: pointer; } button:hover:not([disabled]) { border-color: var(--accent); }
+button[disabled] { opacity: .5; cursor: not-allowed; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+main { padding: 16px; max-width: 1600px; margin: 0 auto; display: grid; gap: 16px; }
+section.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+section.card > h2 { margin: 0; font-size: 14px; padding: 10px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
+.count { color: var(--muted); font-weight: 400; }
+.empty { color: var(--muted); padding: 12px 14px; }
+.err { color: var(--bad); padding: 8px 14px; white-space: pre-wrap; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+.kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.kpi .v { font-size: 22px; font-weight: 600; } .kpi .l { color: var(--muted); font-size: 12px; }
+.kpi.bad .v { color: var(--bad); } .kpi.warn .v { color: var(--warn); }
+.dec { padding: 10px 14px; border-bottom: 1px solid var(--line); display: grid; gap: 6px; }
+.dec:last-child { border-bottom: 0; }
+.dec .q { font-weight: 600; } .dec .p { color: var(--muted); white-space: pre-wrap; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.board { display: grid; grid-template-columns: repeat(8, minmax(170px, 1fr)); gap: 10px; overflow-x: auto; padding: 12px; }
+.col { background: var(--bg); border-radius: 8px; padding: 8px; min-height: 80px; }
+.col h3 { margin: 0 0 8px; font-size: 12px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; }
+.it { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin-bottom: 8px; cursor: pointer; }
+.it:hover { border-color: var(--accent); }
+.it .t { margin: 4px 0; }
+.it .id { color: var(--muted); font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
+.badge { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11px; background: var(--chip); }
+.badge.mr { background: var(--accent, #2563eb); color: #fff; text-decoration: none; margin-left: 4px; }
+.badge.bad, button.bad { background: var(--bad); color: #fff; }
+.run { font-size: 11px; margin-top: 4px; color: var(--muted, #888); }
+.run.live { color: var(--accent, #2563eb); }
+.run.bad { color: var(--bad); }
+pre.err { padding: 4px 0; margin: 0; }
+.S1 { background: var(--bad); color: #fff; } .S2 { background: var(--warn); color: #fff; }
+.S3 { background: var(--chip); } .S4 { background: var(--chip); color: var(--muted); }
+.env-prod { outline: 1px solid var(--bad); } .feat { background: var(--info); color: #fff; }
+#drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(720px, 100%); background: var(--panel);
+  border-left: 1px solid var(--line); box-shadow: -4px 0 24px rgba(0,0,0,.15); overflow-y: auto; z-index: 10; display: none; }
+#drawer.on { display: block; }
+#drawer .hd { position: sticky; top: 0; background: var(--panel); padding: 12px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
+#drawer .bd { padding: 12px 16px; display: grid; gap: 14px; }
+.kv { display: grid; grid-template-columns: 130px 1fr; gap: 4px 10px; font-size: 13px; }
+.kv div:nth-child(odd) { color: var(--muted); }
+.box { border: 1px solid var(--line); border-radius: 8px; padding: 10px; display: grid; gap: 8px; }
+.box h4 { margin: 0; font-size: 12px; color: var(--muted); }
+.tl { display: grid; gap: 6px; font-size: 12px; }
+.tl .e { border-left: 2px solid var(--line); padding-left: 8px; }
+.tl .e b { font-weight: 600; } .tl .e .w { color: var(--muted); }
+pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+textarea { width: 100%; min-height: 60px; }
+#toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
+  padding: 8px 14px; border-radius: 8px; display: none; z-index: 20; max-width: 90%; }
+.add { padding: 12px 14px; display: grid; gap: 8px; grid-template-columns: 1fr 1fr 1fr 1fr; }
+.add .full { grid-column: 1 / -1; }
+@media (max-width: 800px) { .add { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Steward</h1>
+  <a href="/" class="meta">◂ Dashboard</a>
+  <label class="meta">Project <select id="project"><option value="">(tất cả)</option></select></label>
+  <label class="meta">Loại <select id="kind"><option value="">tất cả</option><option value="issue">vấn đề</option><option value="feature">tính năng</option></select></label>
+  <label class="meta">Hiện <select id="status"><option value="open">đang mở</option><option value="all">tất cả</option></select></label>
+  <span class="spacer"></span>
+  <span class="meta" id="writer"></span>
+  <span class="meta" id="runner"></span>
+  <button id="sw" title="công tắc steward (§8.7): TẮT = không nhận việc [Làm] mới, bước đang chạy dừng ở bước kế"></button>
+  <span class="meta" id="mode"></span>
+  <button id="refresh">↻</button>
+</header>
+<main>
+  <div class="kpis" id="kpis"></div>
+  <section class="card" id="tm-card" hidden><h2>Chỉ số toolkit <span class="count" id="tm-label"></span></h2><div class="kpis" id="tm"></div><div id="tm-alerts"></div></section>
+  <section class="card"><h2>Cần bạn quyết <span class="count" id="dec-count"></span></h2><div id="decisions"></div></section>
+  <section class="card"><h2>Bảng việc <span class="count" id="board-count"></span></h2><div class="board" id="board"></div></section>
+  <section class="card"><h2>Thêm việc</h2>
+    <div class="add">
+      <input id="a-project" placeholder="project (vd etask)">
+      <select id="a-kind"><option value="issue">vấn đề</option><option value="feature">tính năng</option></select>
+      <select id="a-sev"><option>S3</option><option>S1</option><option>S2</option><option>S4</option></select>
+      <select id="a-env"><option value="">env —</option><option>dev</option><option>sandbox</option><option>prod</option></select>
+      <input id="a-title" class="full" placeholder="tiêu đề">
+      <textarea id="a-ev" class="full" placeholder="bằng chứng / mô tả (tuỳ chọn)"></textarea>
+      <div class="full"><button class="primary" id="a-go">Thêm</button></div>
+    </div>
+  </section>
+</main>
+<aside id="drawer"><div class="hd"><b id="d-title"></b><span class="spacer"></span><button id="d-close">✕</button></div><div class="bd" id="d-body"></div></aside>
+<div id="toast"></div>
+<script>
+"use strict";
+const COLS = [["Mới", ["new", "triaged", "reopened"]], ["Kế hoạch", ["planned"]], ["Đang sửa", ["coding"]],
+  ["Review", ["in_review"]], ["Đã merge", ["merged"]], ["Đã deploy", ["deployed"]], ["Verified", ["verified"]],
+  ["Chặn / cần bạn", ["blocked", "needs_human"]], ["Đã đóng", ["closed", "wontfix"]]];
+const CODE_VI = { fixed: "đã sửa", not_a_bug: "không phải lỗi (báo nhầm)", duplicate: "trùng việc khác", obsolete: "không còn liên quan", handed_off: "chuyển người khác", wontfix: "không sửa" };
+const ST_VI = { new: "mới", triaged: "đã phân loại", reopened: "mở lại", planned: "kế hoạch", coding: "đang sửa",
+  in_review: "review", merged: "đã merge", deployed: "đã deploy", verified: "verified", blocked: "chặn",
+  needs_human: "cần bạn", closed: "đóng", wontfix: "không sửa" };
+let editKey = "", state = null, current = null;
+(function takeItem() {                                   // deep link: /steward#item=<id> (Telegram, notes)
+  const m = /(?:^#|&)item=([^&]+)/.exec(location.hash || "");
+  if (m) current = decodeURIComponent(m[1]);
+})();
+(function takeKey() {
+  const m = /(?:^#|&)key=([\w-]{16,})/.exec(location.hash || "");
+  if (m) { editKey = m[1]; try { sessionStorage.setItem("dash.key", editKey); } catch (e) {}
+    history.replaceState(null, "", location.pathname + location.search); }
+  else { try { editKey = sessionStorage.getItem("dash.key") || ""; } catch (e) {} }
+})();
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const when = (t) => t ? new Date(t * 1000).toLocaleString("vi-VN", { hour12: false }) : "";
+const dis = () => editKey ? "" : " disabled title=\"mở link có #key do dashboard.py serve in ra\"";
+const safeUrl = (u) => /^https?:\/\//i.test(String(u || "")) ? String(u) : "";
+const usd = (v) => (v === null || v === undefined) ? "—" : "$" + Number(v).toFixed(2);
+const RUN_VI = { queued: "chờ", running: "đang chạy", done: "xong", blocked: "kẹt", failed: "lỗi", paused_quota: "hết quota", cancelled: "huỷ" };
+function mrLinks(data) {
+  return (data.mrs || []).map((m) => { const u = safeUrl(m.url);
+    return u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer" class="badge mr">!${esc(m.iid)}</a>` : `<span class="badge mr">!${esc(m.iid)}</span>`; }).join("");
+}
+function runLine(run) {
+  if (!run || !run.tasks || !run.tasks.length) return "";
+  const t = run.tasks[0];
+  const cls = t.status === "failed" || t.status === "blocked" ? "bad" : (run.active ? "live" : "");
+  return `<div class="run ${cls}">⚙ ${esc(t.step_vi || t.kind)} · ${esc(RUN_VI[t.status] || t.status)}${run.cost_usd ? " · " + usd(run.cost_usd) : ""}</div>`;
+}
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = "none"), 4000); }
+
+async function load() {
+  const q = new URLSearchParams({ project: $("project").value, kind: $("kind").value, status: $("status").value });
+  const r = await fetch("/api/steward?" + q, { cache: "no-store" });
+  const j = await r.json();
+  if (!j.ok) { $("board").innerHTML = `<div class="err">${esc(j.error)}</div>`; return; }
+  state = j.data;
+  render();
+  if (current) openItem(current, true);
+}
+
+function render() {
+  const d = state;
+  $("mode").textContent = editKey ? "sửa được" : "chỉ xem";
+  if (!d.exists) { $("board").innerHTML = `<div class="empty">Chưa có sổ (${esc(d.ledger)}). Thêm việc đầu tiên ở dưới, hoặc <code>python agentkit.py issues add</code>.</div>`; }
+  const off = !!(d.runs || {}).off;
+  $("sw").textContent = off ? "Steward: TẮT" : "Steward: bật";
+  $("sw").className = off ? "bad" : "";
+  $("sw").disabled = !editKey;
+  const w = d.writer || {};
+  $("writer").innerHTML = d.exists ? (w.is_writer ? `máy ghi: <b>máy này</b> (epoch ${w.epoch})` : `<span style="color:var(--warn)">máy này KHÔNG ghi (ghi: ${esc(w.machine_id)}) — thay đổi vào outbox</span>`) : "";
+  const rn = d.runner || {};
+  if (!rn.exists) $("runner").innerHTML = "";
+  else if (rn.error) $("runner").innerHTML = `<span style="color:var(--bad)">ô runner lỗi: ${esc(rn.error)}</span>`;
+  else {
+    const des = rn.desired || {}, me = rn.this || {};
+    const others = (rn.machines || []).filter((m) => m !== rn.runner);
+    const lag = des.machine && des.machine !== rn.runner ? ` <span style="color:var(--warn)">(${esc(des.why)} → ${esc(des.machine)})</span>` : "";
+    const moving = rn.phase === "draining" ? ` <span style="color:var(--warn)">đang chuyển ${esc((rn.handoff || {}).from)}→${esc((rn.handoff || {}).to)}</span>` : "";
+    const btns = others.map((m) => `<button data-machine="${esc(m)}" ${editKey ? "" : "disabled"} title="chuyển tới mốc lịch kế tiếp (${esc(rn.schedule)})">→ ${esc(m)}</button>`).join(" ");
+    const warn = me.runner ? "" : ` <span style="color:var(--warn)" title="[Làm] / quyết định ở máy này không có hiệu lực">máy này (${esc(me.alias || "?")}) không chạy — bấm [Làm] trên ${esc(rn.runner)}</span>`;
+    $("runner").innerHTML = `máy chạy: <b>${esc(rn.runner)}</b>${lag}${moving} ${btns}${warn}`;
+  }
+  const sel = $("project"), cur = sel.value;
+  sel.innerHTML = `<option value="">(tất cả)</option>` + (d.projects || []).map((p) => `<option ${p === cur ? "selected" : ""}>${esc(p)}</option>`).join("");
+  const items = d.items || [];
+  const open = items.filter((i) => (d.open_statuses || []).includes(i.status));
+  const cnt = (f) => open.filter(f).length;
+  $("kpis").innerHTML = [
+    ["Việc mở", open.length, ""], ["S1", cnt((i) => i.severity === "S1"), cnt((i) => i.severity === "S1") ? "bad" : ""],
+    ["S2", cnt((i) => i.severity === "S2"), cnt((i) => i.severity === "S2") ? "warn" : ""],
+    ["Prod", cnt((i) => i.env === "prod"), ""], ["Cần bạn", cnt((i) => i.status === "needs_human") + (d.decisions || []).length, (d.decisions || []).length ? "warn" : ""],
+    ["Tính năng", cnt((i) => i.kind === "feature"), ""]].map(([l, v, c]) => `<div class="kpi ${c}"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+  const tm = d.toolkit_metrics || {};
+  $("tm-card").hidden = !tm.label;
+  if (tm.label) {
+    const pct = (v) => (v === null || v === undefined ? "—" : Math.round(v * 100) + "%");
+    $("tm-label").textContent = `(${tm.label})`;
+    $("tm").innerHTML = [
+      ["Báo nhầm", pct(tm.false_alarm_rate), tm.false_alarm_rate > 0.3 ? "bad" : ""], ["Mở lại", pct(tm.reopen_rate), tm.reopen_rate > 0.15 ? "warn" : ""],
+      ["Tự xong", pct(tm.auto_share), ""], ["Tới verified (h)", tm.lead_time_h_median ?? "—", ""],
+      ["Lượt agent", tm.agent_runs ?? "—", ""], ["Chi phí USD", tm.cost_usd ?? "—", ""],
+      ["Có token", pct(tm.token_measured_share), tm.token_measured_share !== null && tm.token_measured_share < 0.9 ? "warn" : ""],
+      ["Daemon fatal", tm.daemon_fatal ?? "—", tm.daemon_fatal ? "bad" : ""], ["Feedback", tm.feedback_records ?? "—", ""]]
+      .map(([l, v, c]) => `<div class="kpi ${c}"><div class="v">${esc(String(v))}</div><div class="l">${l}</div></div>`).join("");
+    $("tm-alerts").innerHTML = (tm.alerts || []).map((a) => `<div class="meta">⚠ ${esc(a.title)} — ${esc(a.evidence)}</div>`).join("");
+  }
+  const decs = d.decisions || [];
+  $("dec-count").textContent = decs.length ? `(${decs.length})` : "";
+  $("decisions").innerHTML = decs.length ? decs.map((x) => `<div class="dec">
+      <div class="q">${esc(x.question)} ${x.item_id ? `<a href="#" data-open="${esc(x.item_id)}" class="meta">${esc(x.item_id)}</a>` : ""}</div>
+      ${x.proposal ? `<div class="p">Đề xuất: ${esc(x.proposal)}</div>` : ""}
+      <div class="row">${(x.options && x.options.length ? x.options : ["đồng ý"]).map((o) => `<button data-answer="${esc(x.id)}" data-rev="${x.rev}" data-opt="${esc(o)}"${dis()}>${esc(o)}</button>`).join("")}
+        <button data-answer="${esc(x.id)}" data-rev="${x.rev}" data-opt="cancel"${dis()}>huỷ câu hỏi</button>
+        <input placeholder="lý do (tuỳ chọn)" data-reason="${esc(x.id)}" style="flex:1;min-width:160px"><span class="meta">${when(x.created)}</span></div></div>`).join("")
+    : `<div class="empty">Không có quyết định nào chờ bạn.</div>`;
+  const cols = $("status").value === "all" ? COLS : COLS.slice(0, -1);
+  $("board").style.gridTemplateColumns = `repeat(${cols.length}, minmax(170px, 1fr))`;
+  $("board-count").textContent = `(${items.length})`;
+  if (d.exists) $("board").innerHTML = cols.map(([name, sts]) => {
+    const its = items.filter((i) => sts.includes(i.status));
+    return `<div class="col"><h3><span>${name}</span><span>${its.length}</span></h3>${its.map(card).join("")}</div>`;
+  }).join("");
+}
+
+function card(i) {
+  const canWork = ["new", "triaged", "reopened"].includes(i.status);
+  // a click on an MR link must open GitLab, not the drawer
+  return `<div class="it ${i.env === "prod" ? "env-prod" : ""}" data-open="${esc(i.id)}">
+    <div class="row"><span class="badge ${i.severity}">${i.severity}</span>${i.kind === "feature" ? `<span class="badge feat">tính năng</span>` : ""}
+      ${i.env ? `<span class="badge">${esc(i.env)}</span>` : ""}${i.seen_count > 1 ? `<span class="badge" title="số lần gặp">×${i.seen_count}</span>` : ""}</div>
+    <div class="t">${esc(i.title)}</div><div class="id">${esc(i.id)} · ${esc(ST_VI[i.status] || i.status)} ${mrLinks(i.data || {})}</div>
+    ${runLine(((state.runs || {}).items || {})[i.id])}
+    ${canWork ? `<div class="row" style="margin-top:6px"><button class="primary" data-work="${esc(i.id)}" data-upd="${i.updated}"${dis()}>Làm</button></div>` : ""}</div>`;
+}
+
+async function openItem(id, quiet) {
+  current = id;
+  const r = await fetch("/api/steward/item?id=" + encodeURIComponent(id), { cache: "no-store" });
+  const j = await r.json();
+  if (!j.ok) { if (!quiet) toast(j.error); return; }
+  const { item: it, events, links, decisions, budget, run, steward_off } = j.data;
+  $("d-title").textContent = `${it.id} — ${it.title}`;
+  const allowed = (state.transitions || {})[it.status] || [];
+  const others = (state.statuses || []).filter((s) => s !== it.status && !allowed.includes(s));
+  const data = it.data || {};
+  $("d-body").innerHTML = `
+    <div class="kv">
+      <div>Trạng thái</div><div><b>${esc(ST_VI[it.status] || it.status)}</b></div>
+      <div>Mức độ / env</div><div><span class="badge ${it.severity}">${it.severity}</span> ${esc(it.env || "—")}</div>
+      <div>Loại · nguồn</div><div>${it.kind === "feature" ? "tính năng" : "vấn đề"} · ${esc(it.source || "—")}</div>
+      <div>Gốc (ngân sách)</div><div class="id">${esc(it.root_id)}</div>
+      <div>Người phụ trách</div><div>${esc(it.owner || "—")}</div>
+      <div>Gặp</div><div>${it.seen_count} lần · đầu ${when(it.created)} · cuối ${when(it.last_seen)}</div>
+      ${it.fingerprint ? `<div>Fingerprint</div><div class="id">${esc(it.fingerprint)}</div>` : ""}
+      ${Object.keys(data).map((k) => `<div>${esc(k)}</div><div><pre>${esc(typeof data[k] === "string" ? data[k] : JSON.stringify(data[k], null, 1))}</pre></div>`).join("")}
+    </div>
+    ${stewardBox(it, run || {}, steward_off)}
+    <div class="box"><h4>Đổi trạng thái</h4>
+      <div class="row">${allowed.map((s) => `<button data-to="${s}"${dis()}>→ ${esc(ST_VI[s] || s)}</button>`).join("")}</div>
+      <div class="row"><select id="force-to"><option value="">ép sang…</option>${others.map((s) => `<option value="${s}">${esc(ST_VI[s] || s)}</option>`).join("")}</select>
+        <input id="st-reason" placeholder="lý do (bắt buộc khi ép / đóng)" style="flex:1"><button id="force-go"${dis()}>Ép</button></div>
+      <div class="row">Khi đóng: <select id="st-code"><option value="">— vì sao kết thúc —</option>${(state.close_codes || []).map((c) => `<option value="${c}">${esc(CODE_VI[c] || c)}</option>`).join("")}</select>
+        ${it.close_code ? `<span class="meta">đã đóng vì: <b>${esc(CODE_VI[it.close_code] || it.close_code)}</b></span>` : ""}</div>
+      <div class="row">Mức độ ${["S1", "S2", "S3", "S4"].map((s) => `<button data-sev="${s}" ${s === it.severity ? "disabled" : dis()}>${s}</button>`).join("")}</div>
+    </div>
+    <div class="box"><h4>Ghi chú</h4><textarea id="note"></textarea><div><button id="note-go"${dis()}>Lưu ghi chú</button></div></div>
+    <div class="box"><h4>Liên kết</h4>
+      ${links.length ? `<table>${links.map((l) => `<tr><td>${esc(l.a === it.id ? l.b : l.a)}</td><td>${esc(l.rel)}</td><td>${l.confirmed ? "đã xác nhận" : "đề xuất"}</td></tr>`).join("")}</table>` : `<div class="meta">chưa có</div>`}
+      <div class="row"><input id="lk-b" placeholder="id item kia (vd etask#I-xxxxx)" style="flex:1">
+        <select id="lk-rel">${(state.rels || []).map((r) => `<option>${r}</option>`).join("")}</select><button id="lk-go"${dis()}>Nối</button></div>
+      <div class="meta">same_root do bạn nối ⇒ hai việc dùng chung ngân sách sửa.</div>
+    </div>
+    <div class="box"><h4>Ngân sách tự động (theo gốc)</h4>
+      <table><tr><th>bộ đếm</th><th>đã dùng</th><th>trần</th></tr>${Object.entries(budget).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.used}</td><td>${v.limit}</td></tr>`).join("")}</table>
+      <div class="row"><select id="gr-c">${(state.budget_counters || []).map((c) => `<option>${c}</option>`).join("")}</select>
+        <input id="gr-n" type="number" min="1" value="1" style="width:70px"><input id="gr-r" placeholder="lý do" style="flex:1"><button id="gr-go"${dis()}>Cấp thêm</button></div>
+    </div>
+    ${decisions.length ? `<div class="box"><h4>Quyết định</h4>${decisions.map((x) => `<div>${esc(x.question)} — <b>${esc(x.status)}</b>${x.answer ? `: ${esc(x.answer)}` : ""}</div>`).join("")}</div>` : ""}
+    <div class="box"><h4>Lịch sử</h4><div class="tl">${events.map((e) => `<div class="e"><b>${esc(e.op)}</b> <span class="w">${when(e.at)} · ${esc(e.by)}</span><pre>${esc(evText(e))}</pre></div>`).join("")}</div></div>`;
+  $("drawer").classList.add("on");
+  $("drawer").dataset.upd = it.updated;
+}
+
+function stewardBox(it, run, off) {
+  const data = it.data || {};
+  const tasks = run.tasks || [];
+  if (!tasks.length && !data.branch && !(data.mrs || []).length)
+    return `<div class="box"><h4>Steward (S2)</h4><div class="meta">Chưa chạy. Bấm [Làm] (hoặc chuyển sang “kế hoạch”) — steward nhận trong ≤ 5 phút${off ? " khi được BẬT lại" : ""}.</div></div>`;
+  return `<div class="box"><h4>Steward (S2)${off ? ` <span class="badge bad">đang TẮT</span>` : ""}</h4>
+    <div class="kv">
+      <div>Nhánh</div><div class="id">${esc(data.branch || "—")}</div>
+      <div>MR</div><div>${mrLinks(data) || "—"}${(data.mrs || []).map((m) => ` <span class="meta">@${esc(String(m.sha || "").slice(0, 10))}</span>`).join("")}</div>
+      <div>Agent</div><div>${run.turns || 0} lượt · ${Math.round((run.agent_s || 0) / 60)} phút · ${usd(run.cost_usd)}${run.unmeasured ? ` <span class="meta">(+${run.unmeasured} lượt chưa đo)</span>` : ""} · ${(run.tokens_out || 0).toLocaleString("vi-VN")} token ra</div>
+    </div>
+    ${tasks.length ? `<table><tr><th>task</th><th>bước</th><th>trạng thái</th><th>cập nhật</th></tr>${tasks.map((t) => `<tr>
+      <td class="id" title="${esc(t.id)}">${esc(t.kind.replace("steward_", ""))}</td><td>${esc(t.step_vi || "—")}</td>
+      <td>${esc(RUN_VI[t.status] || t.status)}</td><td class="meta">${when(t.updated)}</td></tr>
+      ${t.error ? `<tr><td colspan="4"><pre class="err">${esc(t.error)}</pre></td></tr>` : ""}`).join("")}</table>` : ""}
+  </div>`;
+}
+
+function evText(e) {
+  const d = e.data || {};
+  if (e.op === "status") return `${d.frm} → ${d.to}${d.code ? " [" + (CODE_VI[d.code] || d.code) + "]" : ""}${d.reason ? " — " + d.reason : ""}${d.forced ? " (ép)" : ""}`;
+  if (e.op === "note") return d.text || "";
+  if (e.op === "add") return d.created ? `tạo: ${d.title || ""}${d.evidence ? "\n" + (typeof d.evidence === "string" ? d.evidence : JSON.stringify(d.evidence)) : ""}` : `gặp lại${d.reopened ? " — mở lại" : ""}${d.evidence ? ": " + (typeof d.evidence === "string" ? d.evidence : JSON.stringify(d.evidence)) : ""}`;
+  return JSON.stringify(d);
+}
+
+async function act(body) {
+  if (!editKey) { toast("Cần mở link có #key do dashboard.py serve in ra"); return null; }
+  const r = await fetch("/api/steward", { method: "POST", cache: "no-store",
+    headers: { "Content-Type": "application/json", "X-Dashboard-Key": editKey }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));
+  if (!j.ok) { toast(j.error || "lỗi"); return null; }
+  const res = j.result || {};
+  toast(res.applied === false ? "Máy này không phải máy ghi — đã đưa vào outbox" : "Đã lưu");
+  await load();
+  return res;
+}
+
+document.addEventListener("click", async (e) => {
+  const t = e.target;
+  if (t.closest("a.mr")) { e.stopPropagation(); return; }           // MR link: let the browser open it
+  if (t.id === "sw") { const on = !!(state.runs || {}).off;
+    if (!on && !confirm("TẮT steward? Không nhận việc [Làm] mới; task đang chạy dừng ở bước kế tiếp.")) return;
+    return act({ action: "switch", on }); }
+  const mc = t.closest("[data-machine]");
+  if (mc) { if (!confirm(`Chuyển máy chạy sang ${mc.dataset.machine}? (tới mốc lịch kế tiếp; việc steward đang dở chạy xong trước)`)) return;
+    return act({ action: "machine", machine: mc.dataset.machine }); }
+  const w = t.closest("[data-work]");
+  if (w) { e.stopPropagation(); return act({ action: "work", id: w.dataset.work, updated: Number(w.dataset.upd) }); }
+  const ans = t.closest("[data-answer]");
+  if (ans) { const reason = (document.querySelector(`[data-reason="${CSS.escape(ans.dataset.answer)}"]`) || {}).value || "";
+    return act({ action: "answer", decision: ans.dataset.answer, answer: ans.dataset.opt, rev: Number(ans.dataset.rev), reason }); }
+  const op = t.closest("[data-open]");
+  if (op) { e.preventDefault(); return openItem(op.dataset.open); }
+  const upd = Number($("drawer").dataset.upd);
+  if (t.dataset.to) return act({ action: "status", id: current, to: t.dataset.to, reason: $("st-reason").value, code: $("st-code").value, updated: upd });
+  if (t.dataset.sev) return act({ action: "severity", id: current, severity: t.dataset.sev, reason: $("st-reason").value });
+  if (t.id === "force-go") { if (!$("force-to").value) return toast("chọn trạng thái"); return act({ action: "status", id: current, to: $("force-to").value, reason: $("st-reason").value, code: $("st-code").value, updated: upd }); }
+  if (t.id === "note-go") return act({ action: "note", id: current, text: $("note").value });
+  if (t.id === "lk-go") return act({ action: "link", id: current, b: $("lk-b").value.trim(), rel: $("lk-rel").value });
+  if (t.id === "gr-go") return act({ action: "grant", id: current, counter: $("gr-c").value, n: Number($("gr-n").value), reason: $("gr-r").value });
+  if (t.id === "d-close") { current = null; $("drawer").classList.remove("on"); }
+  if (t.id === "a-go") { const res = await act({ action: "add", project: $("a-project").value.trim(), kind: $("a-kind").value, severity: $("a-sev").value,
+      env: $("a-env").value, title: $("a-title").value.trim(), evidence: $("a-ev").value });
+    if (res) { $("a-title").value = ""; $("a-ev").value = ""; } }
+  if (t.id === "refresh") load();
+});
+["project", "kind", "status"].forEach((id) => $(id).addEventListener("change", load));
+load();
+setInterval(() => { if (!document.hidden) load(); }, 15000);
+</script>
+</body>
+</html>
