@@ -7,8 +7,9 @@ tick() runs as a Coordinator hook on every cycle (coordinator.load_registry).
     python autofix.py tick [--json]            # one pass: decide per MR (MR_AUTOFIX=shadow only logs)
     python autofix.py status [<project> <iid>] # ledgers
 
-A loop starts ONLY when I asked for the review on FChat (request source=fchat, by_id = my FChat id) AND
-the MR is mine (author = the GitLab token's user). tick() is cheap (no agent): it looks at the real state
+A loop starts ONLY when the MR is mine (author = the GitLab token's user) AND either I asked for the review on
+FChat (request source=fchat, by_id = my FChat id) OR I put the label MR_AUTOFIX_LABEL on it (the time the label
+was added is the request time: removing + re-adding it opens a new loop after a closed one). tick() is cheap (no agent): it looks at the real state
 every cycle — live MR head, reviews posted at that head, the ledger — and takes ONE idempotent step.
 
 Config (.env):
@@ -16,6 +17,12 @@ Config (.env):
   MR_AUTOFIX_OWNER_FCHAT_ID  my FChat user id (default: the FChat token's owner, via /user/me)
   MR_AUTOFIX_MAX_ROUNDS      fix rounds per loop (default 3)
   MR_AUTOFIX_SINCE           ignore FChat requests older than this (epoch / ISO); default = first tick in the mode
+  MR_AUTOFIX_MACHINE         runner alias of THE machine that runs the loop (e.g. ubuntu-c); other machines
+                             tick nothing even with MR_AUTOFIX=on (.env is synced between machines). That
+                             machine keeps claiming mr_autofix + review_mr tasks when it is not the runner.
+                             Empty = whichever machine has MR_AUTOFIX=on (old behaviour).
+  MR_AUTOFIX_LABEL           GitLab label that starts a loop on my MR (default: autofix; "off" = FChat only)
+  MR_AUTOFIX_LABEL_POLL_SEC  how often GitLab is asked for labelled MRs (default 300)
 """
 
 import argparse
@@ -41,6 +48,108 @@ OPEN_TASK = ("queued", "running", "paused_quota")   # a blocked round = needs a 
 def mode() -> str:
     m = (rc.config.get("MR_AUTOFIX") or "off").strip().lower()
     return m if m in ("off", "shadow", "on") else "off"
+
+
+def pinned_machine() -> str:
+    return (rc.config.get("MR_AUTOFIX_MACHINE") or "").strip()
+
+
+def machine_ok() -> tuple:
+    """(ok, why): may THIS machine run the loop? Pinned by MR_AUTOFIX_MACHINE (runner cell alias)."""
+    want = pinned_machine()
+    if not want:
+        return True, ""
+    from agent_skill_toolkit.workflows.steward import runner as R
+    alias = R.my_alias()
+    if alias == want:
+        return True, ""
+    return False, f"MR_AUTOFIX_MACHINE={want}, this machine is {alias or '(not in the runner cell)'}"
+
+
+def pinned_kinds() -> tuple:
+    """Store kinds this machine claims even when it is not the runner (runner.apply_hold): the loop's own
+    fix rounds and the re-reviews it asks for. Only on the pinned machine, only when the loop is on."""
+    if mode() != "on" or not pinned_machine():
+        return ()
+    ok, _ = machine_ok()
+    return (KIND, "review_mr@autofix") if ok else ()   # only the reviews autofix asked for (store.claim)
+
+
+def label() -> str:
+    v = (rc.config.get("MR_AUTOFIX_LABEL") or "autofix").strip()
+    return "" if v.lower() in ("off", "0", "false", "no") else v
+
+
+def label_added_at(events, name: str) -> int:
+    """Epoch of the LATEST 'add' of label `name` in GitLab resource_label_events (0 = never). Pure."""
+    from datetime import datetime
+    best = 0
+    for e in events or []:
+        lab = (e or {}).get("label") or {}
+        if (e or {}).get("action") == "add" and lab.get("name") == name and e.get("created_at"):
+            try:
+                at = int(datetime.fromisoformat(str(e["created_at"]).replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                continue
+            best = max(best, at)
+    return best
+
+
+LABEL_MAX_PAGES = 20                       # 100/page: 2,000 MRs / label events — far beyond one person's MRs
+
+
+def _get_all(url: str) -> list:
+    """Every page of a GitLab list endpoint (per_page=100). Raises on any error (the caller keeps its cache)."""
+    import gitlab_api
+    out = []
+    sep = "&" if "?" in url else "?"
+    for page in range(1, LABEL_MAX_PAGES + 1):
+        res = gitlab_api._request(f"{url}{sep}per_page=100&page={page}")
+        if not isinstance(res, list):
+            raise RuntimeError(f"GitLab list failed: {str(res)[:200]}")
+        out += res
+        if len(res) < 100:
+            return out
+    raise RuntimeError(f"more than {LABEL_MAX_PAGES} pages: {url}")
+
+
+def _as_keys(mrs: dict) -> dict:
+    return {tuple(int(x) for x in k.split("-", 1)): v for k, v in (mrs or {}).items()}
+
+
+def label_requests(now: int = 0) -> dict:
+    """{(project_id, iid): label-added epoch} for my OPEN MRs carrying the label, across projects. Polled at
+    most every MR_AUTOFIX_LABEL_POLL_SEC (cached in temp/autofix/label_requests.json), every page read. Any
+    GitLab error (HTTP or network) keeps the previous answer and waits a full poll interval: a loop must not
+    start or stop because GitLab blinked."""
+    name = label()
+    if not name:
+        return {}
+    now = now or rc.now()
+    path = rc.temp_dir("autofix", "label_requests.json")
+    cached = _load_json(path) or {}
+    old = cached.get("mrs") if cached.get("label") == name else {}
+    if cached.get("label") == name and now - int(cached.get("at") or 0) < rc.cfg_int("MR_AUTOFIX_LABEL_POLL_SEC", 300):
+        return _as_keys(old)
+    import urllib.parse
+    import gitlab_api
+    base = gitlab_api.config.gitlab_base_url()
+    out, error = {}, ""
+    try:
+        q = urllib.parse.urlencode({"scope": "created_by_me", "state": "opened", "labels": name})
+        for m in _get_all(f"{base}/merge_requests?{q}"):
+            pid, iid = m.get("project_id"), m.get("iid")
+            if not pid or not iid:
+                continue
+            at = label_added_at(_get_all(
+                f"{base}/projects/{int(pid)}/merge_requests/{int(iid)}/resource_label_events"), name)
+            if at:
+                out[f"{pid}-{iid}"] = at
+    except Exception as e:  # noqa: BLE001 — HTTP / network / pagination: keep the previous answer
+        out, error = dict(old or {}), f"{type(e).__name__}: {e}"[:300]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"label": name, "at": now, "mrs": out, "error": error}, f)
+    return _as_keys(out)
 
 
 def max_rounds() -> int:
@@ -295,6 +404,26 @@ def _task_by_ref(st, ref: str):
     return {"id": row[0], "status": row[1], "error": row[2]} if row else None
 
 
+def review_claimable(store, job: dict) -> bool:
+    """Can THIS machine's store run the review the job is waiting for? Under a runner hold the pinned machine
+    claims only `review_mr@autofix`: a review queued earlier by another source (mr_watch, FChat…) would never
+    run here, so it does not count as pending — the loop asks for its own review (bounded by
+    MAX_REVIEW_REQUESTS, then needs_human) instead of waiting forever."""
+    if store is None:
+        return True
+    hold = store.runner_hold()
+    if hold is None:
+        return True
+    rows = store.db.execute(
+        "select coalesce(json_extract(data,'$.intake.source'),''), status from tasks where kind='review_mr' "
+        "and ref=? and status in ('queued','running','paused_quota','blocked')", (job.get("id"),)).fetchall()
+    if not rows:
+        return True                            # no task: the job state alone decides (as before)
+    # a BLOCKED review (e.g. waiting for a human approval) is never claimed: not pending for the loop either —
+    # the loop asks again (bounded by MAX_REVIEW_REQUESTS) and ends in needs_human instead of waiting forever
+    return any(r[1] != "blocked" and (f"review_mr@{r[0]}" in hold or "review_mr" in hold) for r in rows)
+
+
 def mr_head(mr: dict) -> str:
     return (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha") or ""
 
@@ -317,7 +446,13 @@ def execute(store, led: dict, job: dict, action: dict) -> dict:
             res = review_flow.enqueue(pid, iid, source="autofix", requester="autofix")
         except (ValueError, RuntimeError, PermissionError) as e:
             return {"enqueue_error": str(e)[:200]}
-        return {"review_task": res.get("task_id"), "same_head": bool(res.get("same_head"))}
+        out = {"review_task": res.get("task_id"), "same_head": bool(res.get("same_head"))}
+        if res.get("task_duplicate") and res.get("task_id") and not review_claimable(store, job) \
+                and (store.get(res["task_id"]) or {}).get("status") != "blocked":
+            # the job's open review came from another source and this (pinned) machine may not claim it:
+            # take it over, else the loop would wait for a review that never runs here
+            out["taken_over"] = store.retag_source(res["task_id"], "autofix", by="autofix")
+        return out
     return {}
 
 
@@ -332,26 +467,52 @@ def tick(store=None) -> dict:
     m = mode()
     if m == "off":
         return {"mode": m, "actions": []}
+    ok, why = machine_ok()
+    if not ok:
+        return {"mode": m, "actions": [], "skipped": why}
     if m == "on" and store is None:
         from agent_skill_toolkit.core import store as store_mod
         with store_mod.Store() as st:
             return tick(st)
-    me, fid = my_gitlab_username(), my_fchat_id()
+    me = my_gitlab_username()
+    try:
+        fid = my_fchat_id()
+    except Exception:  # noqa: BLE001 — no FChat / lookup timed out: label-started loops still run
+        fid = ""
     since = enabled_since()
     out = []
+    try:
+        labelled = label_requests()
+    except Exception as e:  # noqa: BLE001 — label trigger unavailable: FChat requests still work
+        labelled = {}
+        out.append({"label_error": f"{type(e).__name__}: {e}"[:200]})
+    known = {(int(j.get("project_id") or 0), int(j.get("iid") or 0)) for j in rc.all_jobs()}
+    for (lpid, liid), at in sorted(labelled.items()):
+        if at >= since and (lpid, liid) not in known and m == "on":
+            # a labelled MR with no review job yet: its first review (the loop starts on the next tick)
+            try:
+                import review_flow
+                res = review_flow.enqueue(lpid, liid, source="autofix", requester="autofix-label")
+                out.append({"job": res.get("job_id"), "do": "label_enqueue", "review_task": res.get("task_id")})
+            except Exception as e:  # noqa: BLE001
+                out.append({"job": f"{lpid}-{liid}", "do": "label_enqueue", "error": str(e)[:200]})
+
+    def request_at(job):
+        r = my_request_at(job, fid)
+        r = max(r, int(labelled.get((int(job.get("project_id") or 0), int(job.get("iid") or 0))) or 0))
+        return r if r >= since else 0            # asked before the feature was on: not a loop
+
     for job in rc.all_jobs():
         pid, iid = job.get("project_id"), job.get("iid")
         if not pid or not iid or (job.get("author") or "") != me:
             continue
-        req = my_request_at(job, fid)
-        req = req if req >= since else 0          # asked before the feature was on: not a loop
+        req = request_at(job)
         led = load_ledger(pid, iid)
         if not req and led.get("status") != "running":
             continue
         with ledger_lock(pid, iid):
             led = load_ledger(pid, iid)
-            req = my_request_at(job, fid)
-            req = req if req >= since else 0
+            req = request_at(job)
             if not req and led.get("status") != "running":
                 continue
             try:
@@ -375,7 +536,7 @@ def tick(store=None) -> dict:
                     out.append({"job": job.get("id"), **execute(store, led, job, {"do": "start_round",
                                                                                   "n": led["rounds"][-1]["n"]})})
                     continue
-            pending = job.get("status") in ("queued", "running", "stale")
+            pending = job.get("status") in ("queued", "running", "stale") and review_claimable(store, job)
             new, action = decide(led, job, mr, req, open_task, max_n=max_rounds(), review_pending=pending,
                                  retry_s=rc.cfg_int("MR_AUTOFIX_REVIEW_RETRY_SEC", 600))
             r = my_request(job, fid)

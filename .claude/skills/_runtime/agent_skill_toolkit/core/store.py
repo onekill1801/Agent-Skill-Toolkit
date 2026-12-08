@@ -277,9 +277,25 @@ class Store:
             return deny_all
         return p if expires >= time.time() else {}
 
+    def retag_source(self, task_id: str, source: str, by: str = "") -> bool:
+        """Hand an OPEN task over to another intake source (it becomes claimable under a `kind@source` hold);
+        the previous source is kept in data.intake.taken_over_from. False = no such open task / same source."""
+        with self._tx():
+            r = self.db.execute(
+                f"select coalesce(json_extract(data,'$.intake.source'),'') from tasks where id=? "
+                f"and status in ({','.join('?' * len(OPEN))})", (task_id, *OPEN)).fetchone()
+            if not r or r[0] == source:
+                return False
+            self.db.execute("update tasks set data=json_set(coalesce(data,'{}'), '$.intake.source', ?, "
+                            "'$.intake.taken_over_from', ?), updated=? where id=?",
+                            (source, r[0], time.time(), task_id))
+            self._event(task_id, "retagged", by=by, source=source, previous=r[0])
+        return True
+
     def runner_hold(self):
         """None = no hold. Otherwise the kinds this machine may still claim ([] = nothing new): another machine
-        is the runner (workflows/steward/runner.py). Unreadable = nothing new (fail-safe)."""
+        is the runner (workflows/steward/runner.py). An entry "kind@source" allows only tasks of that kind
+        submitted by that intake source. Unreadable = nothing new (fail-safe)."""
         raw = self.get_setting("runner_hold")
         if not raw:
             return None
@@ -399,8 +415,19 @@ class Store:
             pol_sql, pol_args = self._policy_sql(self.claim_policy())
             hold = self.runner_hold()
             if hold is not None:                 # another machine runs the toolkit: only these kinds
-                pol_sql += f" and t.kind in ({','.join('?' * len(hold))})" if hold else " and 0"
-                pol_args = [*pol_args, *hold]
+                # "kind" = any task of that kind; "kind@source" = only tasks of that kind whose intake source
+                # is `source` (MR autofix pinned to this machine: its own re-reviews, never other reviews)
+                conds, args = [], []
+                for h in hold:
+                    k, _, src = h.partition("@")
+                    if src:
+                        conds.append("(t.kind=? and coalesce(json_extract(t.data,'$.intake.source'),'')=?)")
+                        args += [k, src]
+                    else:
+                        conds.append("t.kind=?")
+                        args.append(k)
+                pol_sql += f" and ({' or '.join(conds)})" if conds else " and 0"
+                pol_args = [*pol_args, *args]
             r = self.db.execute(
                 "select * from tasks t where ("
                 " t.status='queued'"

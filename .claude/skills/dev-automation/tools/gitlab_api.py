@@ -187,13 +187,16 @@ def accept_merge_request(mr_iid: int, remove_source: bool = True,
 
 
 def update_merge_request(mr_iid: int, title: str | None = None, description: str | None = None,
-                         target_branch: str | None = None) -> dict:
-    """Sửa title / mô tả / nhánh đích của MR (PUT, chỉ gửi field được truyền)."""
+                         target_branch: str | None = None, add_labels: str | None = None,
+                         remove_labels: str | None = None) -> dict:
+    """Sửa title / mô tả / nhánh đích / nhãn (thêm, bỏ — CSV) của MR (PUT, chỉ gửi field được truyền)."""
     data = {k: v for k, v in (("title", title), ("description", description),
-                              ("target_branch", target_branch)) if v is not None}
+                              ("target_branch", target_branch), ("add_labels", add_labels),
+                              ("remove_labels", remove_labels)) if v is not None}
     if not data:
         return {"error": True, "status": 0,
-                "message": "update-mr: cần ít nhất một trong --title/--description/--description-file/--target-branch"}
+                "message": "update-mr: cần ít nhất một trong --title/--description/--description-file/"
+                           "--target-branch/--add-labels/--remove-labels"}
     return _request(_api(f"/merge_requests/{int(mr_iid)}"), method="PUT", data=data)
 
 
@@ -208,6 +211,8 @@ def update_mr_cli(argv: list[str]) -> dict:
     group.add_argument("--description")
     group.add_argument("--description-file", help="đường dẫn file Markdown, '-' = stdin")
     ap.add_argument("--target-branch")
+    ap.add_argument("--add-labels", help="CSV nhãn thêm vào (vd autofix)")
+    ap.add_argument("--remove-labels", help="CSV nhãn bỏ đi")
     args = ap.parse_args(argv)
     description = args.description
     if args.description_file:
@@ -220,16 +225,25 @@ def update_mr_cli(argv: list[str]) -> dict:
             except OSError as e:
                 return {"error": True, "status": 0, "message": f"không đọc được {args.description_file}: {e}"}
     sent = {"title": args.title, "description": description, "target_branch": args.target_branch}
-    r = update_merge_request(args.iid, args.title, description, args.target_branch)
+    r = update_merge_request(args.iid, args.title, description, args.target_branch,
+                             args.add_labels, args.remove_labels)
     if not isinstance(r, dict) or r.get("error"):
         return r
     changed = [k for k, v in sent.items() if v is not None]
+    labels_now = set(r.get("labels") or [])
+    if args.add_labels or args.remove_labels:
+        changed.append("labels")
+        add = {x.strip() for x in (args.add_labels or "").split(",") if x.strip()}
+        rem = {x.strip() for x in (args.remove_labels or "").split(",") if x.strip()}
+        if not (add <= labels_now and not (rem & labels_now)):
+            return {"error": True, "status": 0, "message": f"nhãn chưa đúng sau khi sửa: {sorted(labels_now)}"}
     return {
         "iid": r.get("iid"),
         "web_url": r.get("web_url"),
         "title": r.get("title"),
         "target_branch": r.get("target_branch"),
         "updated": changed,
+        "labels": sorted(labels_now),
         # GitLab có thể bỏ khoảng trắng cuối — so sau strip.
         "verified": all((r.get(k) or "").strip() == v.strip() for k, v in sent.items() if v is not None),
     }

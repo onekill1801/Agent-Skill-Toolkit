@@ -150,3 +150,25 @@ sống, trần 3; enqueue throttle. Rủi ro còn lại đã chấp nhận: agen
 
 Đa máy (lease chung); sandbox OS; chống trùng comment/tin tuyệt đối; vòng cho MR không do tôi yêu
 cầu; ngoại lệ sửa test.
+
+## 10. Kích hoạt bằng nhãn + ghim máy (08/12)
+
+Người dùng chốt 08/12: MR của chương trình etask ×100 (và MR khác của tôi) vào vòng autofix **không cần nhắn
+FChat**; autofix **chỉ chạy ở ubuntu-c**.
+
+- **Nhãn** `MR_AUTOFIX_LABEL` (mặc định `autofix`, `off` = chỉ FChat). Vòng mở khi MR **của tôi**, đang mở, có
+  nhãn; thời điểm yêu cầu = lần `add` nhãn mới nhất (`resource_label_events`). Gỡ nhãn rồi gắn lại ⇒ vòng mới
+  sau khi vòng cũ đã đóng (cùng luật `request_at` mới hơn như FChat). Vẫn áp `MR_AUTOFIX_SINCE`.
+  Hỏi GitLab tối đa mỗi `MR_AUTOFIX_LABEL_POLL_SEC` (300 s, cache `temp/autofix/label_requests.json`); GitLab
+  lỗi ⇒ giữ kết quả cũ. MR có nhãn mà chưa có job review ⇒ `review_flow.enqueue(source=autofix)` (chỉ ở `on`).
+  Vòng mở bằng nhãn không có đích FChat ⇒ chỉ ghi chú trên MR.
+- **Ghim máy** `MR_AUTOFIX_MACHINE` (alias trong ô runner, vd `ubuntu-c`). `.env` được đồng bộ giữa các máy nên
+  cờ `MR_AUTOFIX=on` không còn đủ để chọn máy: máy khác alias ⇒ `tick` không làm gì. Máy được ghim vẫn nhận
+  `mr_autofix` + `review_mr@autofix` khi runner đang chọn máy khác (`runner.apply_hold(extra_kinds=…)`).
+  Hold dạng `kind@source` (store.claim): chỉ task `review_mr` có `intake.source = autofix` — review thường còn
+  tồn trong store máy này (vd chặn chờ duyệt) KHÔNG chạy khi máy khác là runner. Store là cục bộ từng máy:
+  task `mr_autofix` chỉ sinh ở máy có `tick` chạy = máy được ghim.
+- Đọc GitLab: đủ mọi trang (100/trang, tối đa 20 trang) cho cả danh sách MR lẫn `resource_label_events`; lỗi HTTP
+  /mạng ⇒ giữ kết quả cũ và chờ hết chu kỳ poll.
+- Gắn nhãn: `gitlab_api.py update-mr <iid> --add-labels autofix` ([WRITE]).
+- Giới hạn: cặp MR develop/prod được sửa độc lập (mỗi MR một vòng) — có thể lệch nhau; người xem lại khi merge.

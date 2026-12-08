@@ -90,9 +90,22 @@ def _install(payload: dict, writer: str = "", epoch: int = None) -> dict:
     return L.install(base64.b64decode(payload["ledger"]), payload["sha"], writer=writer, epoch=epoch)
 
 
+def _autofix_kinds() -> tuple:
+    """Kinds the MR autofix loop needs on THIS machine even when another machine is the runner: autofix is
+    pinned by MR_AUTOFIX_MACHINE (mr-review/tools/autofix.py), not by the runner schedule."""
+    try:
+        d = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "mr-review", "tools"))
+        if d not in sys.path:
+            sys.path.append(d)                 # append: never shadow this tool's own modules
+        import autofix
+        return autofix.pinned_kinds()
+    except Exception:  # noqa: BLE001 — autofix unavailable: no extra kinds
+        return ()
+
+
 def _hold() -> dict:
     with store_mod.Store() as st:
-        return R.apply_hold(st, R.local_state())
+        return R.apply_hold(st, R.local_state(), extra_kinds=_autofix_kinds())
 
 
 def _cancel_leftovers(st, why: str) -> list:

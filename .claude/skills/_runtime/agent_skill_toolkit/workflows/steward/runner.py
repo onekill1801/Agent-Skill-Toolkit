@@ -136,13 +136,23 @@ def is_runner() -> bool:
         return False
 
 
-def apply_hold(st, state: dict) -> dict:
+def my_alias() -> str:
+    """This machine's alias in the runner cell ('' = no cell / not registered / unreadable)."""
+    try:
+        return me(read_cell())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def apply_hold(st, state: dict, extra_kinds=()) -> dict:
     """Store claim gate for this machine: runner = no hold; draining = only a started steward pipeline;
-    otherwise nothing new is claimed (a task already running is never stopped)."""
+    otherwise nothing new is claimed (a task already running is never stopped). `extra_kinds` = kinds this
+    machine keeps claiming even when it is not the runner (MR autofix pinned to one machine)."""
     if state["runner"]:
         st.clear_runner_hold()
         return {"hold": None}
     kinds = list(DRAIN_KINDS) if state["draining"] else []
+    kinds += [k for k in extra_kinds if k not in kinds]
     st.set_runner_hold(kinds, state["why"])
     return {"hold": kinds}
 
