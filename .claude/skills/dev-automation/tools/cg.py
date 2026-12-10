@@ -407,11 +407,37 @@ def build_graph(worktree: str, out_db: str, timeout: int = 3600) -> dict:
             raise SelectorError(f"index unreadable: {e}")
         return got
 
-    idx = index()
-    missing = sorted(code - set(idx))
-    # a skip rule not in DEFAULT_SKIPPED_DIRS: opt the missing files' directories in and index ONCE more
-    if missing and _reinclude_dirs(worktree, _dir_names(missing)):
+    # codegraph (0.9.x) reads negations only from the root .gitignore, not .git/info/exclude: mirror the
+    # opt-ins there for the duration of the index, then put .gitignore back byte for byte (10/12: etask
+    # module/reporting/coverage/ was always skipped -> autofix stopped "index incomplete").
+    gi = os.path.join(worktree, ".gitignore")
+    gi_orig = open(gi, "rb").read() if os.path.isfile(gi) else None
+
+    def negate(names) -> None:
+        names = sorted({n for n in names if n and n not in (".git", ".codegraph", "node_modules")})
+        if not names:
+            return
+        cur = open(gi, encoding="utf-8", errors="replace").read() if os.path.isfile(gi) else ""
+        add = [n for n in names if f"!{n}/" not in cur.split()]
+        if add:
+            with open(gi, "a", encoding="utf-8") as f:
+                f.write(("" if cur.endswith("\n") or not cur else "\n") + "".join(f"!{n}/\n" for n in add))
+
+    try:
+        negate(_dir_names(code) & set(DEFAULT_SKIPPED_DIRS))
         idx = index()
+        missing = sorted(code - set(idx))
+        # a skip rule not in DEFAULT_SKIPPED_DIRS: opt the missing files' directories in and index ONCE more
+        if missing and _reinclude_dirs(worktree, _dir_names(missing)):
+            negate(_dir_names(missing))
+            idx = index()
+    finally:
+        if gi_orig is None:
+            if os.path.isfile(gi):
+                os.remove(gi)
+        else:
+            with open(gi, "wb") as f:
+                f.write(gi_orig)
     missing, extra = sorted(code - set(idx)), sorted(set(idx) - code)
     if missing or extra:
         raise SelectorError(f"index incomplete: {len(missing)} missing {missing[:3]}, {len(extra)} extra {extra[:3]}")
