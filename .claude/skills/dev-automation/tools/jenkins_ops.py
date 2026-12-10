@@ -25,6 +25,7 @@ Usage:
     python jenkins_ops.py create --project etask --env sandbox [--update] [--dry-run]   # [WRITE] Jenkins
     python jenkins_ops.py tags   --project etask --env sandbox [--limit 15]   # versions from git tags
     python jenkins_ops.py run    --project etask --env sandbox --action status|restart|rollback|scale [--tag 1.2.3] [--replicas N] [--wait] [--dry-run] [--via auto|ops|swap]
+    python jenkins_ops.py render --project etask --env sandbox --action scale --replicas 0   # in script swap đã nướng tham số (không gọi Jenkins)
 
 When the Jenkins user may not create jobs (createItem = 403) but may configure the
 build job, `--via swap` (and `auto` when the ops job does not exist) does what people
@@ -35,7 +36,7 @@ queued/running.
 
 Restart/rollback mirror the build job's own deploy steps (scale 0 -> [set image] ->
 scale back to the previous replica count -> rollout status) so they only need the
-permissions the build job already uses. Scale sets the replica count (1..MAX_REPLICAS) with
+permissions the build job already uses. Scale sets the replica count (0..MAX_REPLICAS; 0 = dừng app trong cửa sổ bảo trì) with
 no restart; a later build of the job may reset it (etask sandbox build scales to 1). Protected envs (prod) are refused unless
 --allow-prod. Output: one JSON object.
 """
@@ -57,6 +58,9 @@ import project_config
 
 ACTIONS = ("status", "restart", "rollback", "scale")
 MAX_REPLICAS = 10
+MIN_REPLICAS = 0  # 0 = dừng app (cửa sổ bảo trì) — người dùng duyệt 10/12/2026
+ZERO_WARNING = ("replicas=0: app sẽ DỪNG hoàn toàn (không còn pod phục vụ) cho tới khi scale lại >=1 "
+                "— chỉ dùng trong cửa sổ bảo trì đã duyệt")
 TAG_RE = re.compile(r"^\d+\.\d+\.\d+$")
 REQUIRED = ("job", "agent", "k8s_credential", "resource", "container", "namespace", "image")
 # Values are pasted into a Groovy single-quoted string: allow only harmless characters.
@@ -119,11 +123,12 @@ pipeline {
       when { expression { params.ACTION == 'scale' } }
       steps {
         script {
-          if (!(params.REPLICAS ==~ /^[1-9][0-9]?$/)) { error "REPLICAS must be 1..99, got: ${params.REPLICAS}" }
+          if (!(params.REPLICAS ==~ /^(0|[1-9][0-9]?)$/)) { error "REPLICAS must be 0..99, got: ${params.REPLICAS}" }
         }
         sh '''
           set -e
           echo "scale: $RES -> $REPLICAS replicas"
+          if [ "$REPLICAS" = "0" ]; then echo "WARNING: replicas=0 -> app DUNG hoan toan (cua so bao tri)"; fi
           kubectl --kubeconfig=$K8S_CONFIG -n $NS scale $RES --replicas $REPLICAS
           kubectl --kubeconfig=$K8S_CONFIG -n $NS rollout status $RES --timeout=900s
         '''
@@ -161,7 +166,7 @@ XML = """<?xml version='1.1' encoding='UTF-8'?>
         </hudson.model.StringParameterDefinition>
         <hudson.model.StringParameterDefinition>
           <name>REPLICAS</name>
-          <description>Chỉ dùng cho scale: số pod (1..99)</description>
+          <description>Chỉ dùng cho scale: số pod (0..99; 0 = dừng app)</description>
           <defaultValue></defaultValue>
           <trim>true</trim>
         </hudson.model.StringParameterDefinition>
@@ -212,7 +217,7 @@ def render_script(spec: dict, action: str = "", tag: str = "", replicas=None) ->
               .replace("@NS@", spec["namespace"]).replace("@RES@", spec["resource"])
               .replace("@CONTAINER@", spec["container"]).replace("@IMAGE@", spec["image"]))
     if action:
-        if action not in ACTIONS or (tag and not TAG_RE.match(tag)) or                 (replicas is not None and not 1 <= int(replicas) <= MAX_REPLICAS):
+        if action not in ACTIONS or (tag and not TAG_RE.match(tag)) or                 (replicas is not None and not MIN_REPLICAS <= int(replicas) <= MAX_REPLICAS):
             raise OpsError(f"bad action/tag/replicas for swap: {action!r} {tag!r} {replicas!r}")
         rep = str(int(replicas)) if replicas is not None else ""
         script = (script.replace("params.ACTION", f"'{action}'").replace("params.TAG", f"'{tag}'")
@@ -296,8 +301,10 @@ def _validate_run(spec: dict, args, tags_fn) -> None:
         raise OpsError("--tag is only for --action rollback")
     replicas = getattr(args, "replicas", None)
     if args.action == "scale":
-        if replicas is None or not 1 <= replicas <= MAX_REPLICAS:
-            raise OpsError(f"scale needs --replicas 1..{MAX_REPLICAS}")
+        if replicas is None or not MIN_REPLICAS <= replicas <= MAX_REPLICAS:
+            raise OpsError(f"scale needs --replicas {MIN_REPLICAS}..{MAX_REPLICAS}")
+        if replicas == 0:
+            print(f"WARNING: {ZERO_WARNING}", file=sys.stderr)
     elif replicas is not None:
         raise OpsError("--replicas is only for --action scale")
 
@@ -317,10 +324,12 @@ def cmd_run(spec: dict, args, tags_fn=list_tags) -> dict:
     ns = argparse.Namespace(path=spec["ops_job"], job=None, dry_run=args.dry_run, wait=args.wait,
                             timeout=args.timeout, poll=5,
                             param=[f"ACTION={args.action}", f"TAG={args.tag or ''}",
-                                   f"REPLICAS={getattr(args, 'replicas', None) or ''}"])
+                                   f"REPLICAS={'' if getattr(args, 'replicas', None) is None else args.replicas}"])
     out = jenkins.cmd_build(ns)
     out["ops_job"] = spec["ops_job"]
     out["via"] = "ops"
+    if getattr(args, "replicas", None) == 0:
+        out["warning"] = ZERO_WARNING
     return out
 
 
@@ -358,8 +367,11 @@ def swap_run(spec: dict, args) -> dict:
     steps = ["check build job idle", "GET config.xml -> backup", "POST config.xml (ops script)",
              "build + wait", "POST original config.xml", "verify restored"]
     if args.dry_run:
-        return {"dry_run": True, "via": "swap", "job": job, "action": args.action, "tag": args.tag,
-                "replicas": replicas, "steps": steps, "script": script}
+        out = {"dry_run": True, "via": "swap", "job": job, "action": args.action, "tag": args.tag,
+               "replicas": replicas, "steps": steps, "script": script}
+        if replicas == 0:
+            out["warning"] = ZERO_WARNING
+        return out
 
     st, _, body = jenkins._req("GET", f"{base}/{job}/api/json?tree=inQueue,lastBuild[number,building]")
     if st != 200:
@@ -377,6 +389,8 @@ def swap_run(spec: dict, args) -> dict:
     swapped = swap_xml(original, script)
 
     out = {"via": "swap", "job": job, "action": args.action, "tag": args.tag, "replicas": replicas, "backup": backup}
+    if replicas == 0:
+        out["warning"] = ZERO_WARNING
     try:
         st, _, body = _post_xml(f"{base}/{job}/config.xml", swapped)
         if st not in (200, 302):
@@ -415,7 +429,11 @@ def main() -> int:
     common.add_argument("--project", required=True)
     common.add_argument("--env", required=True)
     common.add_argument("--allow-prod", action="store_true")
-    sub.add_parser("render", parents=[common])
+    rd = sub.add_parser("render", parents=[common],
+                        help="no --action: ops job config.xml; with --action: the baked (swap) pipeline script")
+    rd.add_argument("--action", choices=ACTIONS)
+    rd.add_argument("--tag")
+    rd.add_argument("--replicas", type=int, help=f"pod count for --action scale ({MIN_REPLICAS}..{MAX_REPLICAS})")
     c = sub.add_parser("create", parents=[common])
     c.add_argument("--update", action="store_true", help="overwrite the existing ops job config")
     c.add_argument("--dry-run", action="store_true")
@@ -424,7 +442,7 @@ def main() -> int:
     r = sub.add_parser("run", parents=[common])
     r.add_argument("--action", choices=ACTIONS, required=True)
     r.add_argument("--tag")
-    r.add_argument("--replicas", type=int, help=f"pod count for --action scale (1..{MAX_REPLICAS})")
+    r.add_argument("--replicas", type=int, help=f"pod count for --action scale ({MIN_REPLICAS}..{MAX_REPLICAS}; 0 = dừng app)")
     r.add_argument("--wait", action="store_true")
     r.add_argument("--timeout", type=int, default=1500)
     r.add_argument("--dry-run", action="store_true")
@@ -441,7 +459,12 @@ def main() -> int:
         spec = ops_spec(args._ctx["stack"])
         args._clone_dir = project_config.load(args.project).get("clone_dir", "")
         if args.cmd == "render":
-            sys.stdout.buffer.write(render_xml(spec).encode("utf-8"))
+            if args.action:
+                _validate_run(spec, args, list_tags)
+                text = render_script(spec, args.action, args.tag or "", args.replicas)
+            else:
+                text = render_xml(spec)
+            sys.stdout.buffer.write(text.encode("utf-8"))
             return 0
         if args.cmd == "create":
             out = cmd_create(spec, args)

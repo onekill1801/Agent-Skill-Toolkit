@@ -90,7 +90,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(out["params"], {"ACTION": "rollback", "TAG": "1.2.3", "REPLICAS": ""})
 
     def test_scale_requires_replicas_in_range(self):
-        for n in (None, 0, ops.MAX_REPLICAS + 1):
+        for n in (None, -1, ops.MAX_REPLICAS + 1):
             with self.assertRaises(ops.OpsError):
                 ops.cmd_run(self.spec, run_args(action="scale", replicas=n))
 
@@ -102,6 +102,12 @@ class RunTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"JENKINS_URL": "http://j"}):
             out = ops.cmd_run(self.spec, run_args(action="scale", replicas=3))
         self.assertEqual(out["params"], {"ACTION": "scale", "TAG": "", "REPLICAS": "3"})
+
+    def test_scale_zero_allowed_with_warning(self):
+        with mock.patch.dict(os.environ, {"JENKINS_URL": "http://j"}):
+            out = ops.cmd_run(self.spec, run_args(action="scale", replicas=0))
+        self.assertEqual(out["params"], {"ACTION": "scale", "TAG": "", "REPLICAS": "0"})
+        self.assertIn("DỪNG", out["warning"])
 
 
 class CreateTest(unittest.TestCase):
@@ -201,6 +207,19 @@ class SwapTest(unittest.TestCase):
         self.assertIn("'scale' == 'scale'", s)
         self.assertIn("REPLICAS = \"${'3'}\"", s)
         self.assertIn("--replicas $REPLICAS", s)
+
+    def test_baked_scale_zero_script(self):
+        s = ops.render_script(self.spec, "scale", "", 0)
+        self.assertNotIn("params.", s)
+        self.assertIn("REPLICAS = \"${'0'}\"", s)
+        self.assertIn("'0' ==~ /^(0|[1-9][0-9]?)$/", s)
+        self.assertIn("--replicas $REPLICAS", s)
+
+    def test_swap_dry_run_scale_zero_warns(self):
+        out = ops.swap_run(self.spec, run_args(action="scale", replicas=0, project="etask", env="sandbox"))
+        self.assertTrue(out["dry_run"])
+        self.assertEqual(out["replicas"], 0)
+        self.assertIn("warning", out)
 
     def test_restore_verify_ignores_jenkins_reserialization(self):
         saved = ORIGINAL.replace("&amp;&amp;", "&#38;&#38;").replace("<description>build</description>",
