@@ -261,7 +261,7 @@ python $T/auto-dev/tools/refactor.py program approve <id>                 # bạ
 python $T/auto-dev/tools/coordinator.py work                              # mỗi lát: code → thang kiểm → nhánh riêng
 python $T/auto-dev/tools/refactor.py program status <id>
 ```
-`slices.json`: `[{"id":"s1","title":"..."},{"id":"s2","title":"...","depends_on":["s1"]}]`. Lát có `"run": [lệnh]` chạy bằng tool (vd OpenRewrite), không dùng agent. "Bánh cóc": số vi phạm chỉ được giảm, tăng là lát bị chặn.
+`slices.json`: `[{"id":"s1","title":"..."},{"id":"s2","title":"...","depends_on":["s1"]}]`. Lát có `"run": [lệnh]` chạy bằng tool (vd OpenRewrite), không dùng agent. "Bánh cóc": số vi phạm chỉ được giảm, tăng là lát bị chặn. Luật dùng `deny` (regex câu lệnh cấm) hoặc `max_lines` (file vượt ngưỡng chỉ được ngắn đi, không được dài thêm).
 
 ### 4.8 Tra cứu code nhanh
 

@@ -109,6 +109,66 @@ class RatchetTest(Base):
         self.assertFalse(RF.ratchet("check", self.repo)["passed"])   # the fixed one cannot come back
 
 
+class MaxLinesTest(Base):
+    """A `max_lines` rule: a file over the limit may shrink, never grow."""
+    RULE = {"id": "file-size", "files": r"^src/main/.*\.java$", "max_lines": 5}
+    BIG = J + "service/Big.java"
+
+    def setUp(self):
+        super().setUp()
+        self.write(".agent/architecture.json", json.dumps({"rules": RULES["rules"] + [self.RULE]}))
+        self.big(8)
+        RF.ratchet("init", self.repo)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "rule")
+
+    def big(self, lines, rel=None):
+        self.write(rel or self.BIG, "package com.acme.service;\n" + "// x\n" * (lines - 1))
+        git(self.repo, "add", "-A")
+
+    def check(self):
+        return RF.ratchet("check", self.repo)
+
+    def test_only_the_excess_is_counted(self):
+        self.assertEqual(self.check()["by_rule"], {"web-no-repo": 2, "file-size": 3})
+
+    def test_growth_fails_and_shrinking_passes(self):
+        self.big(9)
+        self.assertEqual(self.check()["new"], {f"file-size|{self.BIG}|lines over 5": 1})
+        self.big(7)
+        self.assertTrue(self.check()["passed"])
+        RF.ratchet("tighten", self.repo)
+        self.big(8)
+        self.assertFalse(self.check()["passed"])
+
+    def test_another_file_may_reach_but_not_pass_the_limit(self):
+        self.big(5, J + "service/Other.java")
+        self.assertTrue(self.check()["passed"])
+        self.big(6, J + "service/Other.java")
+        self.assertFalse(self.check()["passed"])
+
+    def test_rung_blocks_growth_raised_limit_and_follows_a_rename(self):
+        base = git(self.repo, "rev-parse", "HEAD")
+        run = lambda: L.rung_ratchet(None, {"name": "arch", "kind": "ratchet"}, {"repo": self.repo, "base": base})
+        moved = J + "service/core/Big.java"
+        os.makedirs(os.path.join(self.repo, J, "service/core"))
+        git(self.repo, "mv", self.BIG, moved)
+        git(self.repo, "commit", "-qm", "move")
+        self.assertTrue(run()["passed"])
+        self.big(9, moved)
+        git(self.repo, "commit", "-qm", "grow")
+        self.assertFalse(run()["passed"])
+        self.write(".agent/architecture.json", json.dumps({"rules": RULES["rules"] + [dict(self.RULE, max_lines=50)]}))
+        git(self.repo, "commit", "-qam", "raise")
+        self.assertIn("rule 'file-size' changed", run()["summary"])
+
+    def test_rule_needs_exactly_one_positive_check(self):
+        for bad in (dict(self.RULE, deny="x"), dict(self.RULE, max_lines=0), dict(self.RULE, max_lines=True),
+                    dict(self.RULE, max_lines="5")):
+            with self.assertRaises(ValueError, msg=bad):
+                R.parse_rules(json.dumps({"rules": [bad]}))
+
+
 class RatchetRungTest(Base):
     def run_rung(self):
         job = {"repo": self.repo, "base": git(self.repo, "rev-parse", "main")}

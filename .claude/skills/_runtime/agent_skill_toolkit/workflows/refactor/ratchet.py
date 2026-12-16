@@ -3,7 +3,8 @@ that may only SHRINK. "142 -> 0" is the progress bar of a large refactor.
 
     .agent/architecture.json   {"rules": [{"id": "web-no-repo", "files": "(^|/)web/.*\\\\.java$",
                                            "package": "\\\\.web(\\\\.|$)",          # optional
-                                           "deny": "^import\\\\s+.*\\\\.repository\\\\.", "why": "..."}]}
+                                           "deny": "^import\\\\s+.*\\\\.repository\\\\.", "why": "..."},
+                                          {"id": "file-size", "files": "...", "max_lines": 800}]}   # instead of deny
     .agent/ratchet-baseline.json   {"violations": {"<rule>|<file>|<statement>": count}}
 
 Both live under .agent/ (protected: a fixer may not touch them); the ladder rung reads them from the
@@ -13,6 +14,8 @@ imports for Python), so reformatting cannot hide a violation (#3). A rule covers
 (`files`) OR by declared package (`package`), so moving a file elsewhere does not launder it (#4).
 A covered file that cannot be scanned (too big, symlink, unreadable) FAILS the check (#2). Scans run
 in a child process with a time limit (a pathological rule regex cannot hang the ladder, #8).
+
+A `max_lines` rule counts the lines of a file beyond the limit: a file already over it may shrink, not grow.
 
 Limits (the ratchet is a guard against regressions that a human reviews in the MR, not a security
 boundary): a violation moved to uncovered code is caught when its statement is unchanged; moving a
@@ -60,15 +63,21 @@ def parse_rules(text: str) -> list:
         raise ValueError(f"{RULES_FILE}: needs a non-empty `rules` list")
     out, seen = [], set()
     for r in rules:
-        if not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r.get(k) for k in ("id", "files", "deny")):
-            raise ValueError(f"{RULES_FILE}: every rule needs string `id`, `files` (path regex), `deny` (statement regex)")
+        if not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r.get(k) for k in ("id", "files")):
+            raise ValueError(f"{RULES_FILE}: every rule needs string `id`, `files` (path regex)")
+        if ("deny" in r) == ("max_lines" in r):
+            raise ValueError(f"{RULES_FILE}: rule {r['id']!r} needs exactly one of `deny` (statement regex), `max_lines`")
+        if "deny" in r and not (isinstance(r["deny"], str) and r["deny"]):
+            raise ValueError(f"{RULES_FILE}: rule {r['id']!r}: `deny` must be a non-empty regex")
+        if "max_lines" in r and not (type(r["max_lines"]) is int and r["max_lines"] > 0):
+            raise ValueError(f"{RULES_FILE}: rule {r['id']!r}: `max_lines` must be a positive integer")
         if r.get("package") is not None and not (isinstance(r["package"], str) and r["package"]):
             raise ValueError(f"{RULES_FILE}: rule {r['id']!r}: `package` must be a non-empty regex")
         if r["id"] in seen or "|" in r["id"]:
             raise ValueError(f"{RULES_FILE}: rule id {r['id']!r} is duplicated or contains '|'")
         seen.add(r["id"])
         try:
-            out.append({**r, "_files": re.compile(r["files"]), "_deny": re.compile(r["deny"]),
+            out.append({**r, "_files": re.compile(r["files"]), "_deny": re.compile(r["deny"]) if "deny" in r else None,
                         "_pkg": re.compile(r["package"]) if r.get("package") else None})
         except re.error as e:
             raise ValueError(f"{RULES_FILE}: rule {r['id']!r} has a bad regex: {e}")
@@ -76,7 +85,7 @@ def parse_rules(text: str) -> list:
 
 
 def rule_spec(r: dict) -> dict:
-    return {k: r.get(k) for k in ("files", "deny", "package")}
+    return {k: r.get(k) for k in ("files", "deny", "max_lines", "package")}
 
 
 def parse_baseline(text: str) -> dict:
@@ -251,7 +260,12 @@ def scan(repo: str, rules: list, renames: dict = None) -> dict:
                 m = PKG_RX.search(_strip_c_comments(text))
                 pkg = m.group(1) if m else ""
             applicable += [r for r in pkg_rules if r not in applicable and pkg and r["_pkg"].search(pkg)]
-        others = [r for r in rules if r not in applicable] if is_code else []
+        for r in applicable:
+            over = len(text.splitlines()) - r["max_lines"] if r["_deny"] is None else 0
+            if over > 0:
+                out[identity(r["id"], rel, f"lines over {r['max_lines']}")] = over
+        others = [r for r in rules if r not in applicable and r["_deny"]] if is_code else []
+        applicable = [r for r in applicable if r["_deny"]]
         stmts = statements(rel, text)
         for stmt in stmts:
             for r in applicable:
