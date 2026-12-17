@@ -35,6 +35,9 @@ _OWNER_RE = re.compile(r"^[^@]+@(.+):(\d+)(?:#\d+)?$")
 OPEN = ("queued", "running", "paused_quota", "blocked")
 CLOSED = ("done", "failed", "cancelled")
 DEFAULT_LEASE_S = 900
+# kinds that build/test the product (mvn, Testcontainers): capped apart from the shared capacity (heavy_cap)
+HEAVY_KINDS = ("mr_autofix", "verify", "refactor_slice", "steward_fix", "steward_deliver")
+HEAVY_MAX_DEFAULT = 1
 
 
 def max_running_default() -> int:
@@ -326,6 +329,35 @@ class Store:
         except ValueError:
             return 1                                       # unreadable policy: the safest cap
 
+    def heavy_cap(self) -> dict:
+        """Second cap, for the kinds that build/test (mvn, Testcontainers): on a desktop box two of them at
+        once trip systemd-oomd, which kills the whole user session. {"max": n (0 = no cap), "kinds": [...]}.
+        Default 1 over HEAVY_KINDS; settings heavy_max / heavy_kinds (JSON list) override."""
+        try:
+            n = max(0, int(self.get_setting("heavy_max") or HEAVY_MAX_DEFAULT))
+        except ValueError:
+            n = 1                                          # unreadable policy: the safest cap
+        try:
+            kinds = json.loads(self.get_setting("heavy_kinds") or "null")
+        except ValueError:
+            kinds = None
+        if not (isinstance(kinds, list) and all(isinstance(k, str) for k in kinds)):
+            kinds = list(HEAVY_KINDS)
+        return {"max": n, "kinds": kinds}
+
+    def set_heavy_cap(self, n: int = None, kinds: list = None, by: str = "") -> dict:
+        if n is not None:
+            self.set_setting("heavy_max", str(max(0, int(n))), by=by or "cli")
+        if kinds is not None:
+            self.set_setting("heavy_kinds", json.dumps([str(k) for k in kinds]), by=by or "cli")
+        return self.heavy_cap()
+
+    def heavy_running_count(self, kinds: list) -> int:
+        if not kinds:
+            return 0
+        return self.db.execute(f"select count(*) n from tasks where status='running' and lease_until>=? "
+                               f"and kind in ({','.join('?' * len(kinds))})", (time.time(), *kinds)).fetchone()["n"]
+
     def set_capacity(self, n: int, by: str = "") -> int:
         n = max(0, int(n))
         with self._tx():
@@ -413,6 +445,10 @@ class Store:
             if cap and self.running_count() >= cap:
                 return {}
             pol_sql, pol_args = self._policy_sql(self.claim_policy())
+            heavy = self.heavy_cap()
+            if heavy["max"] and heavy["kinds"] and self.heavy_running_count(heavy["kinds"]) >= heavy["max"]:
+                pol_sql += f" and t.kind not in ({','.join('?' * len(heavy['kinds']))})"
+                pol_args = [*pol_args, *heavy["kinds"]]
             hold = self.runner_hold()
             if hold is not None:                 # another machine runs the toolkit: only these kinds
                 # "kind" = any task of that kind; "kind@source" = only tasks of that kind whose intake source

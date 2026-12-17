@@ -5,7 +5,7 @@ show the progress board (agent_skill_toolkit.workflows.coordinator).
     python coordinator.py work  [--parallel N] [--once] [--interval 30] [--kinds review_mr,verify]   # N mặc định = capacity
     python coordinator.py board [--json] [--hours 24]        # progress board (open + closed in last N h)
     python coordinator.py accept <task_id> [--lane vua]      # accept an aTask proposal (atask_intake)
-    python coordinator.py capacity [N]                       # show / set the SHARED cap on live tasks
+    python coordinator.py capacity [N] [--heavy M]           # show / set the SHARED cap on live tasks (+ cap on build/test kinds, default 1)
     python coordinator.py usage [PCT] [--source claude]      # report usage % -> throttling tier (6 h)
     python coordinator.py budget [--daily-agent-runs N]      # hard cap on agent turns per day (0 = none)
 
@@ -135,6 +135,8 @@ def main(argv=None) -> int:
     p.add_argument("--hours", type=float, default=24)
     p = sub.add_parser("capacity")
     p.add_argument("n", nargs="?", type=int, help="set the shared cap (0 = none); omit to show it")
+    p.add_argument("--heavy", type=int, default=None,
+                   help="cap on build/test kinds (mvn) running at once, inside the shared cap (0 = none; default 1)")
     p = sub.add_parser("usage")
     p.add_argument("pct", nargs="?", type=float)
     p.add_argument("--source", default="")
@@ -179,7 +181,11 @@ def main(argv=None) -> int:
             with store_mod.Store() as st:
                 if a.n is not None:
                     st.set_capacity(a.n, by="cli")
-                out = {"max_running": st.capacity(), "running": st.running_count()}
+                if a.heavy is not None:
+                    st.set_heavy_cap(a.heavy, by="cli")
+                hv = st.heavy_cap()
+                out = {"max_running": st.capacity(), "running": st.running_count(),
+                       "heavy": {**hv, "running": st.heavy_running_count(hv["kinds"])}}
         else:
             out = accept(a.task_id, a.lane)
     except (ValueError, PermissionError, RuntimeError) as e:

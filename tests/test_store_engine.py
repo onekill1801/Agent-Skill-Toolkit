@@ -89,6 +89,30 @@ class StoreTest(_Tmp):
         self.assertIn("lease_expired", [e["kind"] for e in self.st.events(a["id"])])
         self.assertEqual(self.st.claim("free-form-owner"), {})
 
+    def test_heavy_kinds_capped_apart_from_shared_capacity(self):
+        """Reviews fill the shared cap; build/test kinds (mvn) run one at a time by default (oomd)."""
+        self.st.set_capacity(4)
+        f1 = self.st.add("mr_autofix", "a!1")
+        f2 = self.st.add("verify", "b!2")
+        r1 = self.st.add("review_mr", "c!3")
+        r2 = self.st.add("review_mr", "d!4")
+        self.assertEqual(self.st.claim("w")["id"], f1["id"])
+        self.assertEqual(self.st.claim("w")["id"], r1["id"])        # verify skipped: one heavy is running
+        self.assertEqual(self.st.claim("w")["id"], r2["id"])
+        self.assertEqual(self.st.claim("w"), {})                     # only the heavy one is left
+        self.assertEqual(self.st.heavy_running_count(self.st.heavy_cap()["kinds"]), 1)
+        self.st.set_heavy_cap(2)
+        self.assertEqual(self.st.claim("w")["id"], f2["id"])
+        self.st.set_heavy_cap(0)                                     # 0 = no heavy cap
+        self.assertEqual(self.st.heavy_cap()["max"], 0)
+
+    def test_heavy_cap_unreadable_falls_back_to_one(self):
+        self.st.set_setting("heavy_max", "junk")
+        self.st.set_setting("heavy_kinds", "{not json")
+        hv = self.st.heavy_cap()
+        self.assertEqual(hv["max"], 1)
+        self.assertIn("mr_autofix", hv["kinds"])
+
     def test_reclaim_with_same_owner_name_fences_the_stale_worker(self):
         """Codex R1 #1: owner names are not identity — every claim mints a new token."""
         t = self.st.add("k", "r")
