@@ -26,8 +26,16 @@ Recall (delete for everyone) — verified WS frame:
      "senderId":<my id>,"metadata":{"allDelete":{"refs":[{"refId":<messageIdInc>}]}}}}
   server replies type "DELETED" with isDeletedForAll:true.
 
+Reply (trả lời một tin cụ thể) — verified 21/12 from the web client bundle + stored messages:
+  the frame carries "refId": <messageIdInc of the target> and metadata.isReply=true; the server
+  fills metadata.refMessage itself. Lấy messageIdInc bằng `messages.py list <gid>`.
+
+File/ảnh đính kèm — REST presign → PUT S3 → callback (see attach.py); server tạo tin FILE/MEDIA.
+
 Usage:
-  python send.py text   --group GROUP_ID --content "hello" [--group-type TYPE] [--yes]
+  python send.py text   --group GROUP_ID --content "hello" [--reply-to INC] [--mention ACC ...] [--group-type TYPE] [--yes]
+  python send.py file   --group GROUP_ID --path F [--path F2 ...] [--caption "..."] [--reply-to INC]
+                        [--kind auto|FILE|IMAGE] [--yes]
   python send.py recall --group GROUP_ID --inc MESSAGE_ID_INC [--yes]
 """
 
@@ -61,8 +69,11 @@ def _resolve_group_type(group_id: str):
 
 
 def build_frame(group_id, content, sender_id, group_type, request_id=None,
-                metadata=None) -> dict:
-    return {
+                metadata=None, reply_to=None) -> dict:
+    metadata = dict(metadata or {})
+    if reply_to is not None:
+        metadata["isReply"] = True
+    frame = {
         "type": "message",
         "data": {
             "requestId": request_id or str(uuid.uuid4()),
@@ -70,10 +81,56 @@ def build_frame(group_id, content, sender_id, group_type, request_id=None,
             "groupId": group_id,
             "groupType": group_type,
             "type": "TEXT",
-            "metadata": metadata or {},
+            "metadata": metadata,
             "senderId": sender_id,
         },
     }
+    if reply_to is not None:
+        frame["data"]["refId"] = int(reply_to)
+    return frame
+
+
+def find_message(group_id, inc, limit=100):
+    """Best-effort: tin có messageIdInc == inc trong `limit` tin gần nhất (để xem trước tin được trả lời)."""
+    r = client.api_get(f"/message-query/group/{group_id}/message", {"limit": limit})
+    if not isinstance(r, dict) or r.get("error"):
+        return None
+    for m in (r.get("regulars") or []) + (r.get("pins") or []):
+        if m.get("messageIdInc") == int(inc):
+            return m
+    return None
+
+
+def group_looks_encrypted(group_id, limit=20):
+    """True nếu tin TEXT gần nhất có nội dung là ciphertext (nhóm E2E). Đo 21/12 ở Saved Messages: text/chú thích
+    plaintext bị server bỏ IM LẶNG (callback vẫn ok, không có tin); file/ảnh không chú thích vẫn gửi được.
+    None = không biết (không đọc được / chưa có tin TEXT)."""
+    try:
+        import crypto
+    except Exception:  # noqa: BLE001
+        return None
+    r = client.api_get(f"/message-query/group/{group_id}/message", {"limit": limit})
+    if not isinstance(r, dict) or r.get("error"):
+        return None
+    texts = [m.get("content") for m in r.get("regulars") or [] if m.get("type") == "TEXT" and m.get("content")]
+    if not texts:
+        return None
+    return sum(1 for t in texts if crypto.looks_encrypted(t)) * 2 > len(texts)
+
+
+def _preview_of(m):
+    if not m:
+        return None
+    files = [f.get("name") for k in ("files", "medias") for f in ((m.get("metadata") or {}).get(k) or [])]
+    content = m.get("content") or ""
+    try:
+        import crypto
+        content = crypto.decrypt_if_needed(content) if content else content
+    except Exception:  # noqa: BLE001
+        pass
+    return {"messageIdInc": m.get("messageIdInc"), "type": m.get("type"),
+            "sender": ((m.get("user") or {}).get("displayName") or m.get("senderId")),
+            "content": content[:200], "files": files}
 
 
 def _u16(text: str) -> int:
@@ -135,7 +192,7 @@ def _outbox():
 
 
 def send_text(group_id, content, group_type=None, sender_id=None, timeout=10,
-              metadata=None, request_id=None, card_id="") -> dict:
+              metadata=None, request_id=None, card_id="", reply_to=None) -> dict:
     """Send one TEXT message. The toolkit posts from the OWNER's account, so the message is written to the
     outbox (board_store) BEFORE the socket opens — the group watcher then knows it is the bot's, not a
     command the owner typed. No outbox = nothing is sent (fail closed)."""
@@ -146,7 +203,8 @@ def send_text(group_id, content, group_type=None, sender_id=None, timeout=10,
         return {"error": True, "status": 0,
                 "message": "could not resolve groupType; pass --group-type explicitly"}
 
-    frame = build_frame(group_id, content, sender_id, group_type, request_id=request_id, metadata=metadata)
+    frame = build_frame(group_id, content, sender_id, group_type, request_id=request_id, metadata=metadata,
+                        reply_to=reply_to)
     req_id = frame["data"]["requestId"]
     try:
         board = _outbox()
@@ -201,6 +259,48 @@ def send_text(group_id, content, group_type=None, sender_id=None, timeout=10,
             board.outbox_done(req_id, state, message_inc=inc)
         finally:
             board.close()
+
+
+def send_file(group_id, paths, caption=None, reply_to=None, kind="auto", card_id="") -> dict:
+    """[WRITE] Gửi file/ảnh (REST presign, attach.py). Ảnh cùng lô → MỘT tin MEDIA, `caption` hiển thị cùng ảnh;
+    file khác → MỘT tin FILE, `caption` (nếu có) gửi thành tin TEXT ngay sau (server bỏ content của tin FILE).
+    Trộn ảnh + file ⇒ 2 tin. Mỗi tin vào outbox trước khi gửi (như send_text) để group_watch biết là của bot."""
+    import attach
+    files = []
+    for p in paths:
+        d = attach.describe(p, kind)
+        if d.get("error"):
+            return d
+        files.append(d)
+    batches = [[f for f in files if f["kind"] == k] for k in ("IMAGE", "FILE")]
+    results, caption_left = [], caption
+    for batch in (b for b in batches if b):
+        is_media = batch[0]["kind"] == "IMAGE"
+        content = caption_left if is_media else None
+        req_id = str(uuid.uuid4())
+        try:
+            board = _outbox()
+            board.outbox_begin(group_id, content or "[file] " + ", ".join(f["fileName"] for f in batch), req_id, card_id)
+        except Exception as e:  # noqa: BLE001
+            return {"error": True, "status": 0, "message": f"outbox unavailable — file not sent: {e}",
+                    "results": results}
+        state = "failed"
+        try:
+            r = attach.upload_and_send(group_id, batch, content=content, reply_to=reply_to, request_id=req_id)
+            state = "sent" if r.get("sent") else "failed"
+        finally:
+            try:
+                board.outbox_done(req_id, state, error="" if state == "sent" else "upload failed")
+            finally:
+                board.close()
+        results.append(r)
+        if r.get("error"):
+            return {"error": True, "status": r.get("status", 0), "message": r.get("message"), "results": results}
+        if is_media:
+            caption_left = None
+    if caption_left:
+        results.append(send_text(group_id, caption_left, card_id=card_id))
+    return {"sent": all(r.get("sent") for r in results), "results": results}
 
 
 def recall_message(group_id, message_id_inc, sender_id=None, timeout=10) -> dict:
@@ -274,21 +374,78 @@ if __name__ == "__main__":
         p.add_argument("--group-type", dest="group_type", default=None,
                        help="e.g. SUPER_PRIVATE / PRIVATE / PUBLIC (auto-detected if omitted)")
         p.add_argument("--sender", dest="sender_id", default=None, help="my user id (default: /user/me)")
+        p.add_argument("--reply-to", dest="reply_to", type=int, default=None,
+                       help="messageIdInc của tin cần trả lời (messages.py list <gid>)")
+        p.add_argument("--mention", action="append", default=[],
+                       help="tag người theo account cty (username/email), lặp lại hoặc phân tách bằng dấu phẩy")
         p.add_argument("--yes", action="store_true", help="actually send; omit for dry-run")
         a = p.parse_args(sys.argv[2:])
+        meta = None
+        if a.mention:
+            import users
+            fr = users.find_by_account(a.mention)
+            if fr["missing"]:
+                client.print_json({"error": True, "status": 0, "message": "không tìm thấy account để tag",
+                                   "missing": fr["missing"]})
+                sys.exit(1)
+            a.content, meta = with_mentions_prefix(a.content, [tuple(u["mention"]) for u in fr["found"]])
 
         if not a.yes:
             sender = a.sender_id or "<resolved from /user/me at send time>"
             gtype = a.group_type or "<auto-detected from group detail>"
-            preview = build_frame(a.group_id, a.content, sender, gtype)
+            preview = build_frame(a.group_id, a.content, sender, gtype, metadata=meta, reply_to=a.reply_to)
+            if a.reply_to is not None:
+                preview["replyingTo"] = _preview_of(find_message(a.group_id, a.reply_to)) or \
+                    f"(không thấy tin #{a.reply_to} trong 100 tin gần nhất — kiểm lại số)"
             print("[DRY-RUN] No message sent. Re-run with --yes to send this frame:",
                   file=sys.stderr)
-            print("[DRY-RUN] WARNING: plaintext content — only correct for NON-secure groups.",
+            print("[DRY-RUN] WARNING: content gui PLAINTEXT. Cho nay KHONG quyet theo co "
+                  "isSecure — kiem RAW vai tin gan nhat (messages.py list <gid> --no-decrypt / "
+                  "crypto.looks_encrypted): neu dang plaintext thi gui doc duoc; neu ciphertext "
+                  "thi KHONG gui duoc (chua co ham encrypt).",
                   file=sys.stderr)
             client.print_json(preview)
             sys.exit(0)
 
-        client.print_json(send_text(a.group_id, a.content, a.group_type, a.sender_id))
+        if group_looks_encrypted(a.group_id):
+            client.print_json({"error": True, "status": 0, "message":
+                               "nhóm đang mã hoá E2E (tin gần nhất là ciphertext) — tin plaintext sẽ bị bỏ im lặng; "
+                               "chưa có hàm encrypt nên không gửi"})
+            sys.exit(1)
+        client.print_json(send_text(a.group_id, a.content, a.group_type, a.sender_id, metadata=meta,
+                                    reply_to=a.reply_to))
+    elif cmd == "file":
+        missing = config.validate()
+        if missing:
+            print(f"[ERROR] Missing config: {', '.join(missing)}", file=sys.stderr)
+            sys.exit(1)
+        import attach
+        p = argparse.ArgumentParser(prog="send.py file")
+        p.add_argument("--group", dest="group_id", required=True)
+        p.add_argument("--path", dest="paths", action="append", required=True, help="lặp lại để gửi nhiều file")
+        p.add_argument("--caption", default=None, help="chú thích (ảnh: hiện cùng ảnh; file: tin TEXT ngay sau)")
+        p.add_argument("--reply-to", dest="reply_to", type=int, default=None, help="messageIdInc của tin cần trả lời")
+        p.add_argument("--kind", default="auto", choices=["auto", "FILE", "IMAGE"],
+                       help="auto: ảnh → IMAGE, còn lại → FILE")
+        p.add_argument("--yes", action="store_true", help="actually send; omit for dry-run")
+        a = p.parse_args(sys.argv[2:])
+        if not a.yes:
+            plan = [attach.describe(x, a.kind) for x in a.paths]
+            out = {"dryRun": True, "group": a.group_id, "files": plan, "caption": a.caption,
+                   "replyTo": a.reply_to}
+            if a.reply_to is not None:
+                out["replyingTo"] = _preview_of(find_message(a.group_id, a.reply_to)) or \
+                    f"(không thấy tin #{a.reply_to} trong 100 tin gần nhất — kiểm lại số)"
+            print("[DRY-RUN] Chưa gửi. Thêm --yes để gửi. File KHÔNG mã hoá E2E.", file=sys.stderr)
+            client.print_json(out)
+            sys.exit(1 if any(x.get("error") for x in plan) else 0)
+        if a.caption and group_looks_encrypted(a.group_id):
+            client.print_json({"error": True, "status": 0, "message":
+                               "nhóm đang mã hoá E2E — chú thích plaintext sẽ bị bỏ im lặng; gửi lại không --caption"})
+            sys.exit(1)
+        r = send_file(a.group_id, a.paths, a.caption, a.reply_to, a.kind)
+        client.print_json(r)
+        sys.exit(1 if r.get("error") else 0)
     else:
         print(f"Unknown command: {cmd}\n", file=sys.stderr)
         print(__doc__)
