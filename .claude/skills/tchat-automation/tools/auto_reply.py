@@ -296,12 +296,16 @@ def _claude_bin():
 
 
 def _accounts():
+    """[(label, home)]; bỏ home không tồn tại trên máy này (vd .env đồng bộ từ Windows mang 'C:\\Users\\…' — trên
+    Linux nó thành thư mục tương đối, claude tự tạo rác trong repo). Không còn gì ⇒ tài khoản mặc định."""
+    accts = []
     if tb is not None:
         try:
-            return tb._accounts()
+            accts = tb._accounts()
         except Exception:  # noqa: BLE001
-            pass
-    return [("default", None)]
+            accts = []
+    ok = [(lab, home) for lab, home in accts if not home or (os.path.isabs(home) and os.path.isdir(home))]
+    return ok or [("default", None)]
 
 
 def _unavailable(text):
