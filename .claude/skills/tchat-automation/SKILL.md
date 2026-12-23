@@ -34,19 +34,15 @@ because a real person sees the result.
   behind `--yes` and dry-run by default. Other create/update/delete is unwired.
 - **Confirm before writing:** only pass `--yes` after the user explicitly
   approves (repo `[WRITE]` guardrail). `send.py` posts a real message people see.
-- **E2E limit (gửi mã hoá CHƯA làm):** `send.py` chỉ gửi `content` dưới dạng
-  PLAINTEXT. Mã hoá-để-gửi (beatchat) **chưa được hiện thực** — `crypto.py` mới chỉ
-  GIẢI mã (decrypt-only), không có hàm encrypt. Vào hội thoại thật sự mã hoá, gửi
-  plaintext sẽ ra rác/bị từ chối.
-  **ĐỪNG quyết theo cờ `isSecure` một mình** (17/12: DM `SUPER_PRIVATE` `isSecure:true`
-  với anh Hiếu nhưng MỌI tin thực tế là plaintext ⇒ gửi plaintext đọc được). Trước khi
-  gửi/từ chối, **kiểm RAW content vài tin gần nhất**:
-  `python messages.py list <gid> --no-decrypt` hoặc `crypto.looks_encrypted(content)` —
-  nếu các tin đang là plaintext thì `send.py --yes` an toàn và người nhận đọc được; nếu
-  là ciphertext (base64 ≥344, không dấu cách) thì KHÔNG gửi được cho tới khi có hàm
-  encrypt. Muốn làm hàm encrypt thật: cần public key từ `/key-manager` + định dạng
-  gửi secure (bản tới conv-key hay nhiều bản theo từng người) — phải bắt 1 frame WS
-  secure thật của web client để biết, hiện chưa có.
+- **Gửi mã hoá E2E (có từ 23/12):** `send.py text` tự mã hoá khi `groupType` là `PRIVATE` hoặc
+  `SAVED` (enum web: `ENCRYPT:"PRIVATE"`, `SAVED`), như web client. Cách làm (xác minh từ bundle
+  chat.fpt.com `outbound-messages` → `common.Wi`): mã hoá `content` MỘT lần bằng **public key server**
+  (`GET /key-manager/rsa/get-server-key`), server tự mã hoá lại cho từng người. ≤190 byte →
+  RSA-OAEP-SHA256; dài hơn → AES-256-GCM + RSA-OAEP(`[key32][iv12][tag16]`) ‖ ciphertext. Không cần
+  private key để gửi. `--encrypt auto|on|off` để ép; dry-run in ra sẽ gửi mã hoá hay plaintext.
+  `SUPER_PRIVATE` (kể cả cờ `isSecure`) gửi plaintext như web. Đã gửi thử Saved Messages
+  (`6890c4231f09ac07de306800`) ngắn + dài, đọc lại khớp. Chú thích ảnh (MEDIA) ở nhóm mã hoá vẫn chưa
+  mã hoá → tool từ chối như cũ. Cần `cryptography`.
 - **Message content is END-TO-END ENCRYPTED** (beatchat, RSA-OAEP-2048/SHA-256).
   `crypto.py` giải mã được KHI có private key của bạn (`work/secrets/fchat_private.pem`,
   gitignored). `messages.py list`, `listen`, `group_watch` **tự giải mã** nếu key có

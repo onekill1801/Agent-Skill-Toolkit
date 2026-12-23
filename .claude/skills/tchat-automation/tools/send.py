@@ -12,11 +12,8 @@ Protocol (verified from a captured WebSocket session):
              "senderId": <my user id> }}
   - server echoes the message back (with messageIdInc) -> delivery confirmed.
 
-⚠️  END-TO-END ENCRYPTION: in "secure" conversations the client encrypts
-`content` (beatchat keypair) before sending. This tool sends content as
-PLAINTEXT, which is correct ONLY for non-secure conversations. Sending plaintext
-into a secure group will store garbage / be rejected. The crypto path is NOT
-implemented (see SKILL.md gaps).
+END-TO-END ENCRYPTION: groupType PRIVATE/SAVED ⇒ `content` is encrypted to the SERVER public key
+(crypto.encrypt_for_server, same as the web client); server re-encrypts per recipient. --encrypt auto|on|off.
 
 ⚠️  This sends a real message visible to real people. Dry-run by default; pass
 --yes only after the user explicitly confirms.
@@ -46,6 +43,10 @@ import sys
 import uuid
 from pathlib import Path
 
+try:
+    import crypto  # cần `cryptography` — chỉ bắt buộc khi gửi vào nhóm mã hoá
+except Exception:  # noqa: BLE001
+    crypto = None
 import client
 import config
 import tokens
@@ -192,7 +193,7 @@ def _outbox():
 
 
 def send_text(group_id, content, group_type=None, sender_id=None, timeout=10,
-              metadata=None, request_id=None, card_id="", reply_to=None) -> dict:
+              metadata=None, request_id=None, card_id="", reply_to=None, encrypt=None) -> dict:
     """Send one TEXT message. The toolkit posts from the OWNER's account, so the message is written to the
     outbox (board_store) BEFORE the socket opens — the group watcher then knows it is the bot's, not a
     command the owner typed. No outbox = nothing is sent (fail closed)."""
@@ -203,7 +204,17 @@ def send_text(group_id, content, group_type=None, sender_id=None, timeout=10,
         return {"error": True, "status": 0,
                 "message": "could not resolve groupType; pass --group-type explicitly"}
 
-    frame = build_frame(group_id, content, sender_id, group_type, request_id=request_id, metadata=metadata,
+    wire = content
+    if encrypt is None:
+        encrypt = str(group_type or "").upper() in ("PRIVATE", "SAVED")
+    if encrypt and content and crypto is None:
+        return {"error": True, "status": 0, "message": "nhóm mã hoá nhưng thiếu thư viện cryptography — không gửi"}
+    if encrypt and content:
+        try:
+            wire = crypto.encrypt_for_server(content)
+        except Exception as e:  # noqa: BLE001
+            return {"error": True, "status": 0, "message": f"mã hoá E2E lỗi — không gửi: {e}"}
+    frame = build_frame(group_id, wire, sender_id, group_type, request_id=request_id, metadata=metadata,
                         reply_to=reply_to)
     req_id = frame["data"]["requestId"]
     try:
@@ -250,6 +261,7 @@ def send_text(group_id, content, group_type=None, sender_id=None, timeout=10,
         return {
             "sent": True,
             "requestId": req_id,
+            "encrypted": wire != content,
             "confirmed": bool(confirmed),
             "echo": confirmed,
         }
@@ -378,8 +390,11 @@ if __name__ == "__main__":
                        help="messageIdInc của tin cần trả lời (messages.py list <gid>)")
         p.add_argument("--mention", action="append", default=[],
                        help="tag người theo account cty (username/email), lặp lại hoặc phân tách bằng dấu phẩy")
+        p.add_argument("--encrypt", default="auto", choices=["auto", "on", "off"],
+                       help="auto: mã hoá khi groupType PRIVATE/SAVED (như web); on/off: ép")
         p.add_argument("--yes", action="store_true", help="actually send; omit for dry-run")
         a = p.parse_args(sys.argv[2:])
+        enc = {"auto": None, "on": True, "off": False}[a.encrypt]
         meta = None
         if a.mention:
             import users
@@ -399,21 +414,21 @@ if __name__ == "__main__":
                     f"(không thấy tin #{a.reply_to} trong 100 tin gần nhất — kiểm lại số)"
             print("[DRY-RUN] No message sent. Re-run with --yes to send this frame:",
                   file=sys.stderr)
-            print("[DRY-RUN] WARNING: content gui PLAINTEXT. Cho nay KHONG quyet theo co "
-                  "isSecure — kiem RAW vai tin gan nhat (messages.py list <gid> --no-decrypt / "
-                  "crypto.looks_encrypted): neu dang plaintext thi gui doc duoc; neu ciphertext "
-                  "thi KHONG gui duoc (chua co ham encrypt).",
-                  file=sys.stderr)
+            gt = a.group_type or _resolve_group_type(a.group_id)[0]
+            will = (str(gt or '').upper() in ('PRIVATE', 'SAVED')) if enc is None else enc
+            print(f"[DRY-RUN] groupType={gt} → content sẽ gửi {'MÃ HOÁ E2E (server key)' if will else 'PLAINTEXT'}"
+                  " (--encrypt auto|on|off để ép).", file=sys.stderr)
             client.print_json(preview)
             sys.exit(0)
 
-        if group_looks_encrypted(a.group_id):
+        if enc is None and str(a.group_type or _resolve_group_type(a.group_id)[0] or '').upper() not in ('PRIVATE', 'SAVED') \
+                and group_looks_encrypted(a.group_id):
             client.print_json({"error": True, "status": 0, "message":
-                               "nhóm đang mã hoá E2E (tin gần nhất là ciphertext) — tin plaintext sẽ bị bỏ im lặng; "
-                               "chưa có hàm encrypt nên không gửi"})
+                               "tin gần nhất là ciphertext nhưng groupType không thuộc loại mã hoá — kiểm lại; "
+                               "muốn gửi mã hoá thì thêm --encrypt on"})
             sys.exit(1)
         client.print_json(send_text(a.group_id, a.content, a.group_type, a.sender_id, metadata=meta,
-                                    reply_to=a.reply_to))
+                                    reply_to=a.reply_to, encrypt=enc))
     elif cmd == "file":
         missing = config.validate()
         if missing:

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""TChat — giải mã tin nhắn E2E (beatchat) bằng RSA private key của bạn.
+"""TChat — mã hoá (gửi) + giải mã (đọc) tin nhắn E2E (beatchat).
+
+Gửi: encrypt_for_server(text) — RSA-OAEP/AES-GCM tới public key server (needs_encryption(groupType)).
+Đọc: giải mã bằng RSA private key của bạn.
 
 Scheme (đã reverse-engineer & xác minh từ web client beatchat):
   • Nội dung tin: base64. Nếu dài = kích thước modulus (256B với RSA-2048) →
@@ -114,6 +117,54 @@ def decrypt_content(content_b64: str, priv) -> str:
     payload = _rsa_oaep(priv, data[:ksize])             # O2/N2: hybrid
     aeskey, iv, extra = payload[:32], payload[32:44], payload[44:]
     return AESGCM(aeskey).decrypt(iv, data[ksize:] + extra, None).decode("utf-8", "replace")
+
+
+# ── encrypt-to-send (đã xác minh từ web client 23/12, outbound-messages → common.Wi) ──
+# Web mã hoá `content` MỘT lần bằng public key của SERVER (GET /key-manager/rsa/get-server-key);
+# server tự mã hoá lại cho từng người nhận. Chỉ khi groupType thuộc {PRIVATE ("ENCRYPT" trong
+# enum web), SAVED}. Tin ≤ 256-66 = 190 byte → RSA-OAEP-SHA256 trực tiếp; dài hơn → AES-256-GCM,
+# rồi RSA-OAEP([aesKey32][iv12][tag16]) ‖ ciphertext-không-tag (khớp decrypt_content).
+ENCRYPTED_GROUP_TYPES = ("PRIVATE", "SAVED")
+_OAEP_OVERHEAD = 66
+
+
+def needs_encryption(group_type) -> bool:
+    return str(group_type or "").upper() in ENCRYPTED_GROUP_TYPES
+
+
+def _oaep():
+    return padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+
+
+def encrypt_content(text: str, pub) -> str:
+    data = text.encode("utf-8")
+    ksize = pub.key_size // 8
+    if len(data) <= ksize - _OAEP_OVERHEAD:
+        return base64.b64encode(pub.encrypt(data, _oaep())).decode()
+    aeskey, iv = AESGCM.generate_key(bit_length=256), os.urandom(12)
+    sealed = AESGCM(aeskey).encrypt(iv, data, None)
+    ct, tag = sealed[:-16], sealed[-16:]
+    head = pub.encrypt(aeskey + iv + tag, _oaep())
+    return base64.b64encode(head + ct).decode()
+
+
+_SERVER_PUB = None
+
+
+def server_public_key():
+    """Public key của server FChat (cache trong tiến trình)."""
+    global _SERVER_PUB
+    if _SERVER_PUB is None:
+        r = client.api_get("/key-manager/rsa/get-server-key")
+        pem = (r or {}).get("serverPublicKey") if isinstance(r, dict) else None
+        if not pem:
+            raise RuntimeError(f"không lấy được serverPublicKey: {str(r)[:200]}")
+        _SERVER_PUB = serialization.load_pem_public_key(pem.encode())
+    return _SERVER_PUB
+
+
+def encrypt_for_server(text: str) -> str:
+    return encrypt_content(text, server_public_key())
 
 
 def looks_encrypted(text) -> bool:
