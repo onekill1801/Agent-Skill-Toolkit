@@ -41,8 +41,7 @@ def main() -> int:
     except Exception:  # noqa: BLE001 — a hook must never break the session
         return 0
     if text:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}},
-                         ensure_ascii=False))
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
     return 0
 
 
