@@ -128,6 +128,24 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(self.posted, ["77-5"])
         self.assertEqual(self.runs(), 1)
 
+    def test_sync_mr_from_long_lived_branch_not_auto_reviewed(self):
+        orig = self.fake_mr
+        self.fake_mr = lambda pid, iid: {**orig(pid, iid), "source_branch": "develop", "target_branch": "prod"}
+        rc.gitlab_mr.side_effect = self.fake_mr
+        rf.enqueue("proj", 6, source="mr_watch")
+        self.work()
+        self.assertEqual(self.runs(), 0)                       # no agent spent on a sync MR
+        self.assertEqual(self.posted, [])
+        rf.enqueue("proj", 7, source="fchat")                  # asked for by a person: still reviewed
+        self.work()
+        self.assertEqual(self.runs(), 1)
+
+    def test_long_lived_skip_rule(self):
+        mr = {"source_branch": "merge/prod-into-develop-20261216"}
+        self.assertIn("long-lived", rf._long_lived_skip(mr, {"requests": [{"source": "mr_watch"}]}))
+        self.assertEqual(rf._long_lived_skip(mr, {"requests": [{"source": "mr_watch"}, {"source": "manual"}]}), "")
+        self.assertEqual(rf._long_lived_skip({"source_branch": "feat/x"}, {"requests": [{"source": "mr_watch"}]}), "")
+
     # ------------------------------------------------------------ F.5 intake gate
     def test_enqueue_records_the_intake_source_and_trust(self):
         out = rf.enqueue("proj", 30, source="fchat", requester_id="U7")

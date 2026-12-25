@@ -69,10 +69,29 @@ def live_head(ctx) -> str:
     return (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha") or ""
 
 
+AUTO_SOURCES = {"mr_watch", "autofix"}
+
+
+def _long_lived_skip(mr: dict, job: dict) -> str:
+    """A sync MR (source = long-lived branch) that only the bots asked for: not reviewed. Its diff is huge
+    and moves with every push, so each push queued a fresh review that waited on a human (etask!2424,
+    23 approvals in a day). A hand / FChat request still reviews it. Pure."""
+    src = mr.get("source_branch") or ""
+    if not rc.gitlab_api.is_long_lived_branch(src):
+        return ""
+    sources = {(r.get("source") or "manual").lower() for r in (job or {}).get("requests", [])} or {"manual"}
+    if not sources <= AUTO_SOURCES:
+        return ""
+    return f"source branch {src} is a long-lived branch (sync MR): no automatic review"
+
+
 def step_fetch(ctx) -> dict:
     mr = getattr(ctx, "_mr", None) or rc.gitlab_mr(_job(ctx)["project_id"], _job(ctx)["iid"])
     if mr.get("state") != "opened":
         return {"skip": f"MR is {mr.get('state')}"}
+    why = _long_lived_skip(mr, _job(ctx))
+    if why:
+        return {"skip": why}
     head = (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha")
     return {"head": head, "sha": head}
 

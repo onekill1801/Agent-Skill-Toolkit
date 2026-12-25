@@ -27,7 +27,7 @@ from agent_skill_toolkit.workflows import engine as E  # noqa: E402
 import autofix  # noqa: E402
 
 KIND = autofix.KIND
-LONG_LIVED = ("develop", "prod", "production", "uat", "main", "master", "staging", "release/*", "merge/*", "hotfix/*")
+LONG_LIVED = rc.gitlab_api.LONG_LIVED_BRANCHES
 MAX_RED_FIXES = 2
 MAX_FILE_BYTES = 1024 * 1024
 STATUSES = ("fixed", "not_fixed", "disputed")

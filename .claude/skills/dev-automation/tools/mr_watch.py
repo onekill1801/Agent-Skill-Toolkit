@@ -299,6 +299,14 @@ def _before_cutoff(mr) -> bool:
         return False          # unknown created_at: do not drop a possibly new MR
 
 
+def _skip_long_lived(mr) -> bool:
+    """MR from a long-lived branch (gitlab_api.LONG_LIVED_BRANCHES) = a sync MR: skipped unless
+    MR_WATCH_LONG_LIVED=review. A review asked for by hand / FChat still runs."""
+    if (config.get("MR_WATCH_LONG_LIVED", "skip") or "skip").strip().lower() == "review":
+        return False
+    return gitlab_api.is_long_lived_branch(mr.get("source_branch") or "")
+
+
 def poll_once(username, who, include_drafts, spawn, state, max_per_cycle=3, baseline=False):
     mrs = gitlab_api.list_review_merge_requests(username, who)
     if mrs and isinstance(mrs[0], dict) and mrs[0].get("error"):
@@ -311,6 +319,13 @@ def poll_once(username, who, include_drafts, spawn, state, max_per_cycle=3, base
         key = f"{mr['project_id']}:{mr['iid']}"
         if state.get(key) == mr["sha"]:
             continue   # already handled at this SHA
+
+        if _skip_long_lived(mr):
+            state[key] = mr["sha"]      # sync MR (develop -> prod, merge/*): no automatic review
+            _save_state(state)
+            print(f"[{_now()}] [bỏ qua] !{mr['iid']} nguồn {mr.get('source_branch')} là nhánh dài hạn — "
+                  f"không tự review (yêu cầu tay vẫn được)")
+            continue
 
         if baseline or _before_cutoff(mr):
             state[key] = mr["sha"]      # first run / opened before the cutoff: record silently, no review

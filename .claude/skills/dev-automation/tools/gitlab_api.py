@@ -21,6 +21,7 @@ Usage:
 """
 
 import contextlib
+import fnmatch
 import json
 import ssl
 import sys
@@ -39,6 +40,18 @@ def _ssl_context() -> ssl.SSLContext:
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
     return ssl.create_default_context()
+
+
+# Branches that live forever (env / release / sync branches). An MR FROM one of these is a sync
+# ("develop -> prod", "merge/prod-into-develop-*"): its diff is huge and moves with every push, so the
+# bots (mr_watch review, autofix) leave it alone. 2026-12-25: etask!2424 develop->prod piled up 23
+# review approvals in a day.
+LONG_LIVED_BRANCHES = ("develop", "develop-*", "prod", "prod_*", "prod-*", "production", "uat", "main", "master",
+                       "staging", "sandbox", "sandbox_*", "id_prod", "release/*", "merge/*", "hotfix/*")
+
+
+def is_long_lived_branch(name: str) -> bool:
+    return bool(name) and any(fnmatch.fnmatchcase(name, p) for p in LONG_LIVED_BRANCHES)
 
 
 _TLS = threading.local()
