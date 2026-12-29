@@ -116,6 +116,8 @@ def _read_only_argv(backend: str, argv: list) -> list:
 
 
 DENY_ENV = "TOOLKIT_AGENT_DENY_PATHS"     # os.pathsep list of absolute paths the agent must not read/edit
+DENY_WRITE_ENV = "TOOLKIT_AGENT_DENY_WRITE_PATHS"   # ... it may read but must not edit (review agent: toolkit code)
+TRACE_ENV = "TOOLKIT_AGENT_TRACE"         # file: one JSON line per claude attempt with every tool call it made
 
 
 def _deny_argv(backend: str, argv: list) -> list:
@@ -123,15 +125,17 @@ def _deny_argv(backend: str, argv: list) -> list:
     permission deny rules (they hold under --dangerously-skip-permissions); a backend that cannot enforce
     them is refused, so run_role moves on. Best effort — Bash can still read: an OS sandbox is the real fix."""
     paths = [p for p in (os.environ.get(DENY_ENV) or "").split(os.pathsep) if p.strip()]
-    if not paths:
+    write_only = [p for p in (os.environ.get(DENY_WRITE_ENV) or "").split(os.pathsep) if p.strip()]
+    if not paths and not write_only:
         return argv
     if backend != "claude":
         raise AgentRunError(f"backend {backend!r} cannot enforce denied paths", {"retry_other_backend": True})
     rules = []
-    for p in paths:
-        p = os.path.abspath(os.path.expanduser(p)).replace("\\", "/")
-        pat = "//" + p.lstrip("/") + ("/**" if os.path.isdir(p) else "")
-        rules += [f"{tool}({pat})" for tool in ("Read", "Edit", "Write")]
+    for group, tools in ((paths, ("Read", "Edit", "Write")), (write_only, ("Edit", "Write", "NotebookEdit"))):
+        for p in group:
+            p = os.path.abspath(os.path.expanduser(p)).replace("\\", "/")
+            pat = "//" + p.lstrip("/") + ("/**" if os.path.isdir(p) else "")
+            rules += [f"{tool}({pat})" for tool in tools]
     return argv + ["--disallowedTools", ",".join(rules)]
 
 
@@ -244,6 +248,45 @@ def _claude_json(out: str, meter: dict = None) -> str:
     return text
 
 
+def _stream_argv(argv: list) -> list:
+    """`--output-format json` -> `stream-json --verbose`: same final result event, plus every tool call."""
+    out = list(argv)
+    if "--output-format" in out:
+        out[out.index("--output-format") + 1] = "stream-json"
+    else:
+        out[1:1] = ["--output-format", "stream-json"]
+    return out if "--verbose" in out else out + ["--verbose"]
+
+
+def _write_trace(path: str, rec: dict) -> None:
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+    except OSError:
+        pass        # no trace line = the reader treats the attempt as unattributable (fail closed)
+
+
+def _claude_stream(out: str, trace: str, returncode: int) -> str:
+    """stream-json stdout -> (the trace line written) the final result event as the json-format stdout
+    _claude_json expects. Tool calls of subagents are in the stream too (parent_tool_use_id)."""
+    uses, result = [], None
+    for line in out.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "assistant":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    uses.append({"name": b.get("name"), "input": b.get("input")})
+        elif ev.get("type") == "result":
+            result = ev
+    _write_trace(trace, {"complete": result is not None, "returncode": returncode, "tool_uses": uses})
+    return json.dumps(result) if result is not None else out
+
+
 def _run_cli(prompt, system, backend, model, cmd_template, prompt_via, timeout,
              cwd=None, env_extra=None, read_only=False, meter=None) -> str:
     if read_only and (cmd_template or backend not in ("claude", "codex")):
@@ -265,6 +308,12 @@ def _run_cli(prompt, system, backend, model, cmd_template, prompt_via, timeout,
     built = _build_argv(argv_tmpl, model or default_model or "", full_prompt, prompt_via)
     argv = _resolve_exec(_deny_argv(backend if not cmd_template else "custom",
                                     _read_only_argv(backend, built) if read_only else built))
+    trace = os.environ.get(TRACE_ENV) if backend == "claude" and not cmd_template else None
+    if trace:
+        argv = _stream_argv(argv)
+    elif os.environ.get(TRACE_ENV):   # a CLI we cannot trace may edit files: mark the attempt unattributable
+        _write_trace(os.environ[TRACE_ENV], {"complete": False, "why": f"backend {backend!r} untraced",
+                                             "tool_uses": []})
     stdin_data = full_prompt if prompt_via == "stdin" else None
     try:
         env = agent_env(env_extra)
@@ -276,7 +325,11 @@ def _run_cli(prompt, system, backend, model, cmd_template, prompt_via, timeout,
             f"CLI '{argv[0]}' not found on PATH. Install it, change backend, or pass "
             f"cmd_template.")
     except subprocess.TimeoutExpired:
+        if trace:
+            _write_trace(trace, {"complete": False, "why": "timeout", "tool_uses": []})
         raise AgentRunError(f"CLI '{argv[0]}' did not respond within {timeout}s.")
+    if trace:
+        proc.stdout = _claude_stream(proc.stdout or "", trace, proc.returncode)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-400:]
         raise _cli_failure(f"CLI '{argv[0]}' exit {proc.returncode}: {tail}",

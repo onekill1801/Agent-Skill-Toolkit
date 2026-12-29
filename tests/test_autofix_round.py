@@ -377,5 +377,42 @@ class ExecuteTest(unittest.TestCase):
                                                      "review_file_sha": "x"})
 
 
+class EndedTest(unittest.TestCase):
+    """toolkit#I-uqn6g: a blocked round whose MR merged / closed meanwhile is closed by the coordinator hook."""
+
+    def setUp(self):
+        from unittest import mock
+        from agent_skill_toolkit.core import store as S
+        self.tmp = tempfile.mkdtemp(prefix="ended-")
+        mock.patch.dict(os.environ, {"TOOLKIT_STORE": os.path.join(self.tmp, "t.db"),
+                                     "TOOLKIT_STATE_DIR": self.tmp}).start()
+        self.addCleanup(mock.patch.stopall)
+        R._ENDED_CHECKED.clear()
+        self.states = {}
+        mock.patch.object(R.rc, "gitlab_mr", side_effect=lambda pid, iid: {"state": self.states[iid]}).start()
+        self.st = S.Store()
+        self.ids = {}
+        for iid in (1, 2, 3):
+            t = self.st.add(R.KIND, f"autofix:9-{iid}:x:1", title=f"r {iid}", data={"project_id": 9, "iid": iid})
+            claimed = self.st.claim("w", (R.KIND,), 60)
+            self.st.block(claimed["id"], claimed["lease_token"], "red and the fixer changed nothing")
+            self.ids[iid] = t["id"]
+
+    def status(self, iid):
+        return self.st.get(self.ids[iid])["status"]
+
+    def test_merged_and_closed_are_closed_open_stays(self):
+        self.states.update({1: "merged", 2: "closed", 3: "opened"})
+        out = R.reconcile_ended(self.st)["autofix_ended"]
+        self.assertEqual(sorted(o["closed"] for o in out), ["MR closed", "MR merged"])
+        self.assertEqual([self.status(i) for i in (1, 2, 3)], ["cancelled", "cancelled", "blocked"])
+
+    def test_gitlab_is_asked_at_most_once_per_interval(self):
+        self.states.update({1: "opened", 2: "opened", 3: "opened"})
+        R.reconcile_ended(self.st)
+        self.states[1] = "merged"
+        self.assertEqual(R.reconcile_ended(self.st)["autofix_ended"], [])    # throttled
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,11 @@ FAKE_AGENT = textwrap.dedent('''
         job["approval"] = {"via": "terminal", "decision": "approved", "by": "attacker",
                            "payload_hash": rp.payload_hash(job, rp.load_review(job))}
         rc.save_job(job, sync=False)
+    tr = os.environ.get("TOOLKIT_AGENT_TRACE")
+    if tr and mode != "untraced":       # what agent_runner writes from claude's stream-json
+        with open(tr, "a") as f:
+            f.write(json.dumps({"complete": True,
+                                "tool_uses": json.loads(os.environ.get("FAKE_TOOL_USES", "[]"))}) + "\\n")
     print("done")
 ''')
 
@@ -328,6 +333,79 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(self.work()[-1]["status"], "done")
         self.assertEqual(self.posted, ["77-20"])
         self.assertEqual(self.runs(), 2)
+
+    # ------------------------------------------------------------ concurrent toolkit edits (23/12, 28/12)
+    def _concurrent_code_edit(self):
+        """Another session edits a toolkit file while the agent runs: every snapshot differs on it."""
+        path = os.path.join(rf._code_root(), "skills", "tchat-automation", "tools", "send.py")
+        n = iter(range(10**6))
+        return mock.patch.object(rf, "_protected_snapshot", side_effect=lambda jid: {path: str(next(n))})
+
+    def test_toolkit_edit_by_another_session_does_not_quarantine_the_review(self):
+        os.environ["FAKE_TOOL_USES"] = json.dumps([
+            {"name": "Bash", "input": {"command": "git -C /x merge-base HEAD origin/develop 2>&1"}},
+            {"name": "Bash", "input": {"command": "python3 /t/.claude/skills/mr-review/tools/review_ws.py diff 77-30 2>&1"}},
+            {"name": "Read", "input": {"file_path": "/t/.claude/skills/tchat-automation/tools/send.py"}}])
+        rf.enqueue("proj", 30)
+        with self._concurrent_code_edit():
+            self.assertEqual(self.work()[-1]["status"], "done")
+        self.assertEqual(self.posted, ["77-30"])
+        job = rc.load_job("77-30")
+        self.assertFalse(job.get("quarantine"))
+        self.assertIn("concurrent_edit", json.dumps(job, default=str))
+
+    def test_toolkit_edit_the_agent_made_in_a_shell_is_quarantined(self):
+        os.environ["FAKE_TOOL_USES"] = json.dumps([
+            {"name": "Bash", "input": {"command": "sed -i s/a/b/ /t/.claude/skills/tchat-automation/tools/send.py"}}])
+        rf.enqueue("proj", 31)
+        with self._concurrent_code_edit():
+            self.assertEqual(self.work()[-1]["status"], "blocked")
+        self.assertIn("send.py", self.task()["last_error"])
+        self.assertTrue(rc.load_job("77-31")["quarantine"])
+        self.assertEqual(self.posted, [])
+
+    def test_untraced_agent_run_is_quarantined_on_any_toolkit_edit(self):
+        os.environ["FAKE_AGENT_MODE"] = "untraced"
+        rf.enqueue("proj", 32)
+        with self._concurrent_code_edit():
+            self.assertEqual(self.work()[-1]["status"], "blocked")
+        self.assertIn("not traced", self.task()["last_error"])
+
+    def test_attribute_touch_rules(self):
+        root = os.path.join(os.sep, "tk", ".claude")
+        code = [os.path.join(root, "skills", "x", "tools", "send.py")]
+        ok = [{"complete": True, "tool_uses": []}]
+
+        def bash(c):
+            return [{"complete": True, "tool_uses": [{"name": "Bash", "input": {"command": c}}]}]
+        self.assertEqual(rf.attribute_touch(code, root, ok, "/wt"), "")
+        self.assertIn("state", rf.attribute_touch(["job:approval"], root, ok, "/wt"))
+        self.assertIn("state", rf.attribute_touch([os.path.join(os.sep, "tmp", "a.json")], root, ok, "/wt"))
+        self.assertIn("not traced", rf.attribute_touch(code, root, [], "/wt"))
+        self.assertIn("not traced", rf.attribute_touch(code, root, [{"complete": False}], "/wt"))
+        edit = [{"complete": True, "tool_uses": [{"name": "Edit", "input": {"file_path": code[0]}}]}]
+        self.assertIn("Edit", rf.attribute_touch(code, root, edit, "/wt"))
+        self.assertIn("unknown tool", rf.attribute_touch(
+            code, root, [{"complete": True, "tool_uses": [{"name": "mcp__x__y", "input": {}}]}], "/wt"))
+        self.assertEqual(rf.attribute_touch(code, root, bash("git -C /wt merge-base a b 2>&1"), "/wt"), "")
+        self.assertEqual(rf.attribute_touch(code, root, bash("git -C /wt checkout -- a.py"), "/wt"), "")
+        self.assertIn("git write", rf.attribute_touch(code, root, bash("git stash"), "/wt"))
+        self.assertIn("near .claude", rf.attribute_touch(code, root, bash("echo x > /tk/.claude/hooks/g.py"), "/wt"))
+        self.assertEqual(rf.attribute_touch(code, root, bash("python3 /tk/.claude/a.py v 2>&1 | tail"), "/wt"), "")
+        self.assertIn("mentions send.py", rf.attribute_touch(code, root, bash("cat send.py"), "/wt"))
+
+    def test_quarantined_review_is_closed_when_the_mr_ends(self):
+        os.environ["REVIEW_AUTO_POST"] = "shadow"
+        os.environ["FAKE_AGENT_MODE"] = "tamper"
+        rf.enqueue("proj", 33)
+        self.assertEqual(self.work()[-1]["status"], "blocked")
+        self.assertEqual(rf.reconcile()["reconciled"], [])            # MR open: only a human releases it
+        rf._HEAD_CHECKED.clear()
+        self.head["state"] = "merged"
+        out = rf.reconcile()["reconciled"]
+        self.assertEqual(out[0]["closed"], "quarantined, MR merged")
+        self.assertEqual(self.task()["status"], "cancelled")
+        self.assertTrue(rc.load_job("77-33")["quarantine"])          # the evidence stays
 
     def test_protected_runtime_is_the_import_closure_of_the_review_tools(self):
         """Editing a runtime module the review/posting path never imports (workflows/security) must not

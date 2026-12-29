@@ -660,6 +660,37 @@ STEPS = [("inputs", step_inputs), ("check", step_check), ("work", step_work), ("
 REGISTRY = {KIND: STEPS}
 
 
+_ENDED_CHECKED = {}     # (pid, iid) -> last time this process asked GitLab (throttle, AUTOFIX_ENDED_CHECK_SEC)
+
+
+def reconcile_ended(store=None) -> dict:
+    """Coordinator hook: a BLOCKED autofix round whose MR was merged or closed meanwhile has nothing left for
+    a human to decide — close it (cancelled) instead of leaving it on the board (toolkit#I-uqn6g). Only the
+    exact blocked revision inspected is closed (if_updated); GitLab unreachable -> try next tick."""
+    if store is None:
+        with store_mod.Store() as st:
+            return reconcile_ended(st)
+    every = rc.cfg_int("AUTOFIX_ENDED_CHECK_SEC", 600)
+    out = []
+    for t in store.list(("blocked",), KIND, 500):
+        d = t.get("data") or {}
+        pid, iid = d.get("project_id"), d.get("iid")
+        if not pid or not iid:
+            continue
+        key = (int(pid), int(iid))
+        if time.time() - _ENDED_CHECKED.get(key, 0) < every:
+            continue
+        _ENDED_CHECKED[key] = time.time()
+        try:
+            state = rc.gitlab_mr(pid, iid).get("state")
+        except Exception:  # noqa: BLE001 — GitLab unreachable: next tick
+            continue
+        if state in ("merged", "closed") and store.resolve_blocked(
+                t["id"], "cancelled", by="autofix:mr-ended", note=f"MR {state}", if_updated=t.get("updated")):
+            out.append({"task": t["id"], "closed": f"MR {state}"})
+    return {"autofix_ended": out}
+
+
 # ----------------------------------------------------------------------------- try (one real round, no push)
 
 def try_round(project: str, iid: int) -> dict:

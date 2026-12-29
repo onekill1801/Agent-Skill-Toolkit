@@ -61,6 +61,7 @@ def load_registry(kinds: list = None) -> tuple:
         reg.update(autofix_round.REGISTRY)
         if not kinds or autofix.KIND in kinds:   # tick: off by default (MR_AUTOFIX), cheap, no agent
             hooks.append(autofix.tick)
+            hooks.append(autofix_round.reconcile_ended)   # blocked round + MR merged/closed -> close it
     except Exception as e:  # noqa: BLE001
         warn.append(f"mr_autofix unavailable: {type(e).__name__}: {e}")
     try:

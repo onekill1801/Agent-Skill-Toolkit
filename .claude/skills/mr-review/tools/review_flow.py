@@ -370,6 +370,67 @@ def _protected_snapshot(jid: str) -> dict:
     return out
 
 
+def _code_root() -> str:
+    """The toolkit's .claude dir: skills (posting/rules code + runtime), hooks, settings."""
+    return os.path.normpath(os.path.join(rc.tools_dir(), "..", "..", ".."))
+
+
+def _read_trace(path: str) -> list:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh if x.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+_FILE_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
+_SHELL_TOOLS = ("Bash", "PowerShell")
+_READ_TOOLS = ("Read", "Grep", "Glob", "LS", "TodoWrite", "Task", "Agent", "WebFetch", "WebSearch",
+               "BashOutput", "KillShell", "ToolSearch")
+_GIT_WRITE = re.compile(r"\bgit\b[^|;&]*(?<![-\w])(checkout|switch|restore|reset|stash|apply|am|clean|commit|"
+                        r"merge|rebase|pull|cherry-pick|revert|mv|rm)(?![-\w])")
+_SHELL_WRITE = re.compile(r"sed\s+-i|\btee\b|\bcp\b|\bmv\b|\brm\b|\bpatch\b|\btruncate\b|\bln\b|"
+                          r"\bwrite\b|write_text|write_bytes|\bopen\(|>(?!&)\s*['\"]?[^\s'\"&|;]*\.claude")
+
+
+def attribute_touch(touched: list, code_root: str, trace: list, worktree: str) -> str:
+    """'' when the change is provably NOT the review agent's, else why it may be (-> quarantine).
+    Not the agent's = only files under the toolkit's .claude dir changed (never job / approval / round state),
+    every agent attempt was traced, and no traced tool call writes there: file tools are denied on code_root
+    (agent_runner DENY_WRITE) and none targets it; no shell command names a touched file, or names .claude /
+    the code root together with a write form; no git command that changes a tree outside the MR worktree.
+    Residual: an obfuscated shell write naming none of these — the isolated executor (§10.2) is the real fix."""
+    root = os.path.normcase(os.path.normpath(code_root)) + os.sep
+    state = [t for t in touched
+             if t.startswith("job:") or not os.path.normcase(os.path.normpath(t)).startswith(root)]
+    if state:
+        return "state: " + ", ".join(os.path.basename(t) for t in state[:4])
+    if not trace or not all(isinstance(r, dict) and r.get("complete") for r in trace):
+        return "agent run not traced"
+    names = {os.path.basename(t) for t in touched}
+    for rec in trace:
+        for use in rec.get("tool_uses") or []:
+            name, inp = use.get("name") or "", use.get("input") or {}
+            if name in _FILE_TOOLS and isinstance(inp, dict):
+                fp = os.path.normcase(os.path.normpath(str(inp.get("file_path") or inp.get("notebook_path") or "")))
+                if fp.startswith(root) or os.path.basename(fp) in names:
+                    return f"{name} {os.path.basename(fp)}"
+                continue
+            if name in _READ_TOOLS or name.startswith("mcp__codegraph__"):
+                continue                     # cannot write files
+            if name not in _SHELL_TOOLS:
+                return f"unknown tool {name}"
+            text = str(inp.get("command") or "") if isinstance(inp, dict) else str(inp)
+            hit = next((n for n in sorted(names) if n in text), None)
+            if hit:
+                return f"{name} mentions {hit}"
+            if (".claude" in text or code_root in text) and _SHELL_WRITE.search(text):
+                return f"{name} writes near .claude"
+            if _GIT_WRITE.search(text) and not (worktree and worktree in text):
+                return f"{name} git write outside the MR worktree"
+    return ""
+
+
 def quarantine(ctx, jid: str, reason: str, touched: list) -> None:
     """Tamper detected: drop whatever approval the agent may have forged, set aside its review,
     and mark job + task so nothing (reconcile, sweep, post) continues without a human
@@ -507,15 +568,30 @@ def step_review(ctx) -> dict:
     argv = [sys.executable, os.path.normpath(AGENT_RUNNER), "--role", ctx.data.get("role", "review"),
             "--cwd", paths.toolkit_root(), "--timeout", str(timeout)]
     t0 = time.time()
+    code_root = _code_root()
+    trace = os.path.join(paths.state_dir("review_trace"), f"{job['id']}-{ctx.task['id']}.jsonl")
+    try:
+        os.remove(trace)
+    except OSError:
+        pass
+    env = dict(os.environ, TOOLKIT_AGENT_TRACE=trace, TOOLKIT_AGENT_DENY_WRITE_PATHS=code_root)
     before = _protected_snapshot(job["id"])
-    p = ctx.run(argv, timeout=timeout + 120, input=prompt)       # agent_runner charges the turn (F.11)
+    p = ctx.run(argv, timeout=timeout + 120, input=prompt, env=env)   # agent_runner charges the turn (F.11)
     after = _protected_snapshot(job["id"])
     touched = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
-    if touched:     # a review agent edited approval / job / posting code: quarantine, a human must look
-        reason = ("review agent modified protected state (possible prompt injection): "
-                  + ", ".join(os.path.basename(t) for t in touched[:8]))
-        quarantine(ctx, job["id"], reason, touched)
-        raise E.NeedsHuman(reason)
+    if touched:
+        why = attribute_touch(touched, code_root, _read_trace(trace), job.get("worktree") or "")
+        if why:     # the agent (or we cannot rule it out) edited approval / job / posting code: a human must look
+            reason = ("review agent modified protected state (possible prompt injection): "
+                      + ", ".join(os.path.basename(t) for t in touched[:8]) + f" [{why}]")
+            quarantine(ctx, job["id"], reason, touched)
+            raise E.NeedsHuman(reason)
+        # only toolkit code changed and the agent's own tool calls never wrote there: another session edited
+        # the toolkit while this review ran (23/12 crypto.py/send.py, 28/12 steward_notify.py/chat_watch.py)
+        with rc.file_lock("queue"):
+            j = rc.load_job(job["id"])
+            rc.log_event(j, "concurrent_edit", files=[os.path.basename(t) for t in touched[:8]])
+            rc.save_job(j, sync=False)
     if p.returncode != 0:
         try:
             err = json.loads((p.stdout or "").strip().splitlines()[-1])
@@ -652,10 +728,22 @@ def reconcile() -> dict:
     every = rc.cfg_int("REVIEW_FLOW_HEAD_CHECK_SEC", 300)
     with store_mod.Store() as st:
         for t in st.list(("blocked",), KIND, 500):
-            if t["data"].get("quarantine"):
-                continue                      # only `release-quarantine` (a human) moves these
             job = rc.load_job(t["data"].get("job_id", ""))
-            if not job or job.get("quarantine"):
+            if t["data"].get("quarantine") or (job and job.get("quarantine")):
+                # only `release-quarantine` (a human) moves these on — except when the MR itself ended:
+                # nothing left to review; the quarantine record stays on the job as evidence
+                if job and time.time() - _HEAD_CHECKED.get(t["id"], 0) >= every:
+                    _HEAD_CHECKED[t["id"]] = time.time()
+                    try:
+                        state = rc.gitlab_mr(job["project_id"], job["iid"]).get("state")
+                    except Exception:  # noqa: BLE001 — GitLab unreachable: try next tick
+                        continue
+                    if state in ("merged", "closed") and st.resolve_blocked(
+                            t["id"], "cancelled", by="reconcile", note=f"quarantined, MR {state}",
+                            if_updated=t.get("updated")):
+                        out.append({"task": t["id"], "closed": f"quarantined, MR {state}"})
+                continue
+            if not job:
                 continue
             status = job.get("status")
             if status in rc.TERMINAL:
