@@ -23,19 +23,13 @@ Mỗi người chạy toolkit **trên máy mình, bằng tài khoản Claude và
    (không dùng chung, không chép token của người khác). Windows dùng `python`, macOS/Linux dùng `python3`.
 2. **Lấy code:** `git clone <URL repo toolkit>` rồi `git checkout <tag stable mới nhất>` (chủ toolkit báo tag).
    Toolkit chỉ dùng thư viện chuẩn Python, không cần `pip install`.
-3. **Cấu hình:** chép `.env.sample` thành `.env` ở gốc repo, chỉ điền các khoá cho việc bạn dùng:
-
-   | Việc | Khoá |
-   |---|---|
-   | Review MR, MR, nhánh | `GITLAB_URL`, `GITLAB_PRIVATE_TOKEN` (token của bạn) |
-   | Task Azure DevOps | `AZURE_DEVOPS_ORG`, `AZURE_DEVOPS_PROJECT`, `AZURE_DEVOPS_PAT` |
-   | aTask | `ATASK_BASE_URL`, `ATASK_PAT_TOKEN` |
-   | Đọc FChat của bạn | `FCHAT_BASE_API_URL`, `FCHAT_BEARER_TOKEN` |
-
-   Token GitLab: nếu chỉ review thì tạo token **chỉ đọc** (`read_api`, `read_repository`) cho an toàn.
-   **Không** điền khoá prod/kube/DB — những việc đó gửi host.
+3. **Cấu hình — để agent làm:** mở Claude Code trong thư mục toolkit và nói "cài toolkit theo ONBOARDING.md".
+   Agent chạy `python agentkit.py team_setup defaults` rồi `team_setup gitlab` / `team_setup atask`: một cửa sổ
+   trình duyệt riêng mở ra, bạn chỉ **đăng nhập và bấm nút tạo token** — script tự đọc token và ghi vào `.env`,
+   agent không thấy token. Không cần copy/dán gì. Token tạo ra chỉ có quyền đọc.
+   **Không** thêm khoá prod/kube/DB — những việc đó gửi host.
 4. **Kiểm máy:** `python agentkit.py doctor` — báo thiếu gì.
-5. **Cấu hình an toàn cho thành viên** (thêm vào `.env`, đừng đổi):
+5. **Cấu hình an toàn cho thành viên** (`team_setup defaults` đã ghi sẵn, đừng đổi):
    - `REVIEW_AUTO_POST=off` — review chỉ ra bản nháp, bạn tự quyết đăng (mặc định của code là `shadow`, nên phải đặt).
    - `TOOLKIT_GUARD_ASK` để trống hoặc `on` — agent hỏi trước mọi lệnh ghi/gửi tin.
    - **Không** chạy các daemon nền (`mr_watch`, `coordinator`, `group_watch`, `steward`…) — đó là phần của host.
