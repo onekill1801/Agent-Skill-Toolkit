@@ -11,6 +11,8 @@ Usage:
     python gitlab_api.py mr-changes <mr_iid>
     python gitlab_api.py mr-comment <mr_iid> "Comment body"
     python gitlab_api.py merge-mr <mr_iid> [--keep-source] [--squash]   # [WRITE] accept/merge MR
+    python gitlab_api.py update-mr <mr_iid> [--title T] [--description TEXT | --description-file F|-]
+                                   [--target-branch B]                  # [WRITE] sửa title/mô tả/nhánh đích
     python gitlab_api.py list-mrs [state]
     python gitlab_api.py mr-discussions <mr_iid>
     python gitlab_api.py mr-detail <mr_iid>
@@ -18,9 +20,12 @@ Usage:
     python gitlab_api.py my-review-mrs [reviewer|assignee|both]
 """
 
+import contextlib
+import fnmatch
 import json
 import ssl
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,13 +42,53 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+# Branches that live forever (env / release / sync branches). An MR FROM one of these is a sync
+# ("develop -> prod", "merge/prod-into-develop-*"): its diff is huge and moves with every push, so the
+# bots (mr_watch review, autofix) leave it alone. 2026-12-25: etask!2424 develop->prod piled up 23
+# review approvals in a day.
+LONG_LIVED_BRANCHES = ("develop", "develop-*", "prod", "prod_*", "prod-*", "production", "uat", "main", "master",
+                       "staging", "sandbox", "sandbox_*", "id_prod", "release/*", "merge/*", "hotfix/*")
+
+
+def is_long_lived_branch(name: str) -> bool:
+    return bool(name) and any(fnmatch.fnmatchcase(name, p) for p in LONG_LIVED_BRANCHES)
+
+
+_TLS = threading.local()
+
+
 def _project_id() -> str:
-    return config.get("GITLAB_PROJECT_ID")
+    # a per-THREAD override (project_scope) wins over the env/.env value: several workers in one
+    # process may talk to different projects at once without touching os.environ
+    return getattr(_TLS, "project_id", None) or config.get("GITLAB_PROJECT_ID")
+
+
+@contextlib.contextmanager
+def project_scope(project_id):
+    """Calls made by THIS thread inside the block use `project_id`."""
+    prev = getattr(_TLS, "project_id", None)
+    _TLS.project_id = str(project_id)
+    try:
+        yield
+    finally:
+        _TLS.project_id = prev
+
+
+@contextlib.contextmanager
+def token_scope(token: str):
+    """Calls made by THIS thread inside the block authenticate with `token` (e.g. the steward's own
+    STEWARD_GITLAB_TOKEN) instead of GITLAB_PRIVATE_TOKEN. Empty token = no change."""
+    prev = getattr(_TLS, "token", None)
+    _TLS.token = token or prev
+    try:
+        yield
+    finally:
+        _TLS.token = prev
 
 
 def _request(url: str, method: str = "GET", data: dict | None = None) -> dict | list:
     """Send an HTTP request to GitLab REST API v4."""
-    token = config.get("GITLAB_PRIVATE_TOKEN")
+    token = getattr(_TLS, "token", None) or config.get("GITLAB_PRIVATE_TOKEN")
     headers = {
         "PRIVATE-TOKEN": token,
         "Content-Type": "application/json",
@@ -94,6 +139,18 @@ def create_merge_request(source_branch: str, title: str,
     })
 
 
+def open_mrs_from(source_branch: str) -> list:
+    """Open MRs whose source is `source_branch` (to never open a second one for the same branch)."""
+    q = urllib.parse.urlencode({"source_branch": source_branch, "state": "opened"})
+    r = _request(_api(f"/merge_requests?{q}"))
+    return r if isinstance(r, list) else []
+
+
+def project_info() -> dict:
+    """The project itself (merge_method, default_branch, ...)."""
+    return _request(_api(""))
+
+
 def get_merge_request(mr_iid: int) -> dict:
     """Get merge request details."""
     url = _api(f"/merge_requests/{mr_iid}")
@@ -140,6 +197,69 @@ def accept_merge_request(mr_iid: int, remove_source: bool = True,
     if squash:
         data["squash"] = True
     return _request(url, method="PUT", data=data)
+
+
+def update_merge_request(mr_iid: int, title: str | None = None, description: str | None = None,
+                         target_branch: str | None = None, add_labels: str | None = None,
+                         remove_labels: str | None = None) -> dict:
+    """Sửa title / mô tả / nhánh đích / nhãn (thêm, bỏ — CSV) của MR (PUT, chỉ gửi field được truyền)."""
+    data = {k: v for k, v in (("title", title), ("description", description),
+                              ("target_branch", target_branch), ("add_labels", add_labels),
+                              ("remove_labels", remove_labels)) if v is not None}
+    if not data:
+        return {"error": True, "status": 0,
+                "message": "update-mr: cần ít nhất một trong --title/--description/--description-file/"
+                           "--target-branch/--add-labels/--remove-labels"}
+    return _request(_api(f"/merge_requests/{int(mr_iid)}"), method="PUT", data=data)
+
+
+def update_mr_cli(argv: list[str]) -> dict:
+    """CLI `update-mr <iid> ...` → kết quả gọn: field đã đổi + GitLab có lưu đúng nội dung không."""
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="gitlab_api.py update-mr")
+    ap.add_argument("iid", type=int)
+    ap.add_argument("--title")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--description")
+    group.add_argument("--description-file", help="đường dẫn file Markdown, '-' = stdin")
+    ap.add_argument("--target-branch")
+    ap.add_argument("--add-labels", help="CSV nhãn thêm vào (vd autofix)")
+    ap.add_argument("--remove-labels", help="CSV nhãn bỏ đi")
+    args = ap.parse_args(argv)
+    description = args.description
+    if args.description_file:
+        if args.description_file == "-":
+            description = sys.stdin.read()
+        else:
+            try:
+                with open(args.description_file, encoding="utf-8") as fh:
+                    description = fh.read()
+            except OSError as e:
+                return {"error": True, "status": 0, "message": f"không đọc được {args.description_file}: {e}"}
+    sent = {"title": args.title, "description": description, "target_branch": args.target_branch}
+    r = update_merge_request(args.iid, args.title, description, args.target_branch,
+                             args.add_labels, args.remove_labels)
+    if not isinstance(r, dict) or r.get("error"):
+        return r
+    changed = [k for k, v in sent.items() if v is not None]
+    labels_now = set(r.get("labels") or [])
+    if args.add_labels or args.remove_labels:
+        changed.append("labels")
+        add = {x.strip() for x in (args.add_labels or "").split(",") if x.strip()}
+        rem = {x.strip() for x in (args.remove_labels or "").split(",") if x.strip()}
+        if not (add <= labels_now and not (rem & labels_now)):
+            return {"error": True, "status": 0, "message": f"nhãn chưa đúng sau khi sửa: {sorted(labels_now)}"}
+    return {
+        "iid": r.get("iid"),
+        "web_url": r.get("web_url"),
+        "title": r.get("title"),
+        "target_branch": r.get("target_branch"),
+        "updated": changed,
+        "labels": sorted(labels_now),
+        # GitLab có thể bỏ khoảng trắng cuối — so sau strip.
+        "verified": all((r.get(k) or "").strip() == v.strip() for k, v in sent.items() if v is not None),
+    }
 
 
 def add_mr_comment(mr_iid: int, body: str) -> dict:
@@ -244,6 +364,7 @@ def list_review_merge_requests(username: str, who: str = "reviewer",
                 "target_branch": mr.get("target_branch", ""),
                 "web_url": mr.get("web_url", ""),
                 "updated_at": mr.get("updated_at", ""),
+                "created_at": mr.get("created_at", ""),
                 "draft": mr.get("draft", mr.get("work_in_progress", False)),
             })
     return merged
@@ -320,6 +441,9 @@ if __name__ == "__main__":
         remove_source = "--keep-source" not in sys.argv
         squash = "--squash" in sys.argv
         _print_json(accept_merge_request(int(sys.argv[2]), remove_source, squash))
+
+    elif cmd == "update-mr" and len(sys.argv) >= 3:
+        _print_json(update_mr_cli(sys.argv[2:]))
 
     elif cmd == "list-mrs":
         state = sys.argv[2] if len(sys.argv) >= 3 else "opened"

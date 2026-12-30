@@ -1,0 +1,8 @@
+{
+  "_comment": "URL dùng chung cho thành viên (không bí mật). team_setup.py defaults chép vào .env của họ.",
+  "GITLAB_URL": "https://gitlab.fis.vn",
+  "SSL_VERIFY": "false",
+  "ATASK_BASE_URL": "https://etask.sandbox.kytaplatform.com/services/etask",
+  "ATASK_PAT_HEADER": "X-eTask-PAT",
+  "ATASK_VERIFY_SSL": "false"
+}

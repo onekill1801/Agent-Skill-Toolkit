@@ -11,7 +11,8 @@ What it does
   YOU out of the batch, then:
     * appends a dated section to  temp/fchat_tasks/digest.md  (a running to-do list)
     * pushes a short summary of the NEW items to Telegram (remote-control bot)
-- It does NOT send anything back into any conversation. Pure read + notify.
+- By itself it sends nothing back. Optional auto-reply (auto_reply.py, OFF by default, `python auto_reply.py on`)
+  rides the same socket: replies to tech questions by itself, asks you on Telegram for the rest.
 
 Note: TChat messages are E2E-encrypted (beatchat RSA-OAEP). Với private key có
 mặt, task_digest tự giải mã cả hội thoại secure; không có key thì chỉ phần plaintext
@@ -558,11 +559,13 @@ def flush(buf, push_telegram, atask_list=None, owner_name=""):
 
 # ----------------------------- WS loop --------------------------------------
 
-def _handle(obj, me, buf, seen):
+def _handle(obj, me, buf, seen, ar=None):
     data = obj.get("data") or {}
     if data.get("type") != "TEXT":
         return
     sender = data.get("senderId")
+    if sender == me and ar is not None:
+        ar.on_own_message(data)   # bạn tự trả lời ⇒ bot huỷ nháp của hội thoại đó
     if not sender or sender == me:
         return  # ignore own messages
     gid = data.get("groupId")
@@ -594,6 +597,11 @@ def _handle(obj, me, buf, seen):
     }
     _persist(item)
     buf.add(item)
+    if ar is not None:
+        try:
+            ar.on_message(data, content)
+        except Exception as e:  # noqa: BLE001 — bot trả lời lỗi không được làm hỏng digest
+            print(f"[{_now()}] [autoreply] lỗi: {e}", file=sys.stderr)
     where = "DM" if item["is_direct"] else f"Nhóm {item['gname']}"
     print(f"[{_now()}] [{where}] {item['sender_name']}: {content[:80]}")
 
@@ -610,6 +618,14 @@ def run(interval_min, push_telegram, atask_list=None):
                   or meobj.get("name") or "")
     buf = Buffer()
     seen = set()
+    ar = None
+    try:
+        import auto_reply
+        ar = auto_reply.AutoReply(me, owner_name)
+        st = "BẬT" if auto_reply.load_cfg()["enabled"] else "tắt (python auto_reply.py on)"
+        print(f"[{_now()}] auto-reply: {st}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[{_now()}] auto-reply không nạp được: {e}", file=sys.stderr)
     stop = threading.Event()
 
     def _flusher():
@@ -628,7 +644,7 @@ def run(interval_min, push_telegram, atask_list=None):
     try:
         while True:
             try:
-                ws = ws_client.WebSocket(config.ws_url(), subprotocols=[tokens.ensure_fresh()],
+                ws = ws_client.WebSocket(config.ws_url(), subprotocols=tokens.ws_subprotocols(),
                                          origin=config.web_origin(), timeout=20,
                                          verify=config.verify_ssl())
                 print(f"[{_now()}] connected.")
@@ -652,7 +668,7 @@ def run(interval_min, push_telegram, atask_list=None):
                     except Exception:
                         o = None
                     if isinstance(o, dict) and o.get("type") == "message":
-                        _handle(o, me, buf, seen)
+                        _handle(o, me, buf, seen, ar)
                     if time.time() - last_ping > 20:
                         ws.send_text("ping")
                         last_ping = time.time()

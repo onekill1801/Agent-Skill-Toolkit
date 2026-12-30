@@ -50,6 +50,9 @@ def _headers(auth=True, content_type=None) -> dict:
             print("[ERROR] FCHAT_BEARER_TOKEN is not set. Run: python config.py", file=sys.stderr)
             sys.exit(1)
         h["Authorization"] = f"Bearer {token}"
+        dev = tokens.device_id()
+        if dev:
+            h["x-device-id"] = dev   # required since the Keycloak login (else 401 "Missing device")
     if content_type:
         h["Content-Type"] = content_type
     return h
