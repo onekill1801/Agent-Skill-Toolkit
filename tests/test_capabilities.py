@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Team capability catalog: every skill / command / tool / @bot command it names exists; renders are in sync."""
+"""Team capability catalog: every skill / command / tool / @bot command it names exists; CAPABILITIES.md is in sync."""
 
 import os
 import sys
@@ -26,20 +26,11 @@ class CatalogTest(unittest.TestCase):
         cat = C.load()
         with open(os.path.join(_ROOT, "docs", "team", "CAPABILITIES.md"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), C.render_md(cat), "run: python agentkit.py capabilities render")
-        with open(os.path.join(_ROOT, "docs", "team", "capabilities.html"), encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), C.render_html(cat), "run: python agentkit.py capabilities render")
-
-    def test_html_escapes_text(self):
-        cat = C.load()
-        cat["items"][0]["what"] = "<script>alert(1)</script>"
-        page = C.render_html(cat)
-        self.assertNotIn("<script>alert(1)", page)
-        self.assertIn("&lt;script&gt;", page)
 
     def test_render_writes_both_files(self):
         out = tempfile.mkdtemp(prefix="cap-")
         res = C.render(C.load(), out)
-        self.assertEqual(len(res["written"]), 2)
+        self.assertEqual(len(res["written"]), 1)
         self.assertTrue(all(os.path.getsize(p) > 0 for p in res["written"]))
 
 

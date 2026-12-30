@@ -77,7 +77,7 @@ Giải thích cho người dùng:
 - Làm trong repo sản phẩm: đặt biến môi trường `CLAUDE_CODE_PLUGIN_DIRS=<thư mục toolkit>` rồi mở Claude Code trong
   repo đó.
 - Cập nhật khi chủ toolkit báo tag mới: `git fetch --tags && git checkout <tag mới>`.
-- Danh mục + hướng dẫn dạng trang: `docs/team/capabilities.html` (mở bằng trình duyệt).
+- Hướng dẫn: `docs/team/TEAM-GUIDE.md`; danh mục: `docs/team/CAPABILITIES.md` (đọc trên GitLab hoặc trong repo).
 - Agent có thể sai: mọi nhận xét/thay đổi code người dùng đọc và chịu trách nhiệm trước khi đăng/merge.
 
 ## Kết thúc

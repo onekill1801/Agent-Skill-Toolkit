@@ -4,8 +4,7 @@ Toolkit này là một bộ skill cho Claude Code giúp làm việc hằng ngày
 Mỗi người chạy toolkit **trên máy mình, bằng tài khoản Claude và token của chính mình**. Việc bạn không tự làm được
 (cần quyền prod, k8s, Jenkins…) thì **nhắn vào group yêu cầu host** trên FChat, host làm giúp.
 
-- Danh mục đầy đủ việc làm được: [`CAPABILITIES.md`](CAPABILITIES.md) hoặc mở `capabilities.html` bằng trình duyệt
-  (có ô tìm và lọc theo nhóm). Trong terminal: `python agentkit.py capabilities list`.
+- Danh mục đầy đủ việc làm được: [`CAPABILITIES.md`](CAPABILITIES.md) (đọc trên GitLab hoặc trong repo). Trong terminal: `python agentkit.py capabilities list`.
 - Có thắc mắc hoặc lỗi: nhắn chủ toolkit.
 
 ## 1. Hai cách dùng
